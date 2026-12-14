@@ -1,0 +1,15 @@
+{
+  "run_id": "9bc31a15",
+  "task": "fineweb_ppl",
+  "checkpoint": "final",
+  "git_commit": "d4f37f2492c165d09443b5d615b62853558cd2eb",
+  "created_at": "2026-09-27T19:05:54Z",
+  "metrics": {
+    "model_type": "koopman",
+    "fineweb_ppl": {
+      "loss": 2.53971448958357,
+      "ppl": 12.676051309444905,
+      "n_tokens": 18997248
+    }
+  }
+}

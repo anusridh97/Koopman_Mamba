@@ -1,0 +1,11 @@
+{
+  "checkpoint": "/scratch/m000151-pm06/cqiu/hf/hub/models--state-spaces--mamba3-mimo-1.5b/snapshots/bc6b5d0f7994fe4cb3478242e92da8daf9ee29ec",
+  "held_out_data_dir": "/scratch/m000151-pm06/cqiu/tok100b/val",
+  "metrics": {
+    "fineweb_ppl": {
+      "loss": 2.2725801363028344,
+      "ppl": 9.704407233615823,
+      "n_tokens": 18997248
+    }
+  }
+}

@@ -1,0 +1,34 @@
+# lambada_openai, with dataset_name pointing at the config that is ACTUALLY in
+# our offline cache.
+#
+# The stock task (lm_eval/tasks/lambada/lambada_openai.yaml) declares
+# `dataset_name: default`, but EleutherAI/lambada_openai was re-versioned and
+# our cache holds exactly one config: `en`. Offline, that mismatch raises
+#   ValueError: Couldn't find cache for EleutherAI/lambada_openai for config
+#   'default'.  Available configs in the cache: ['en']
+# and because the harness builds EVERY task before running ANY, it aborted the
+# whole 6-task job with zero results.
+#
+# `default` and `en` are the same English data for this dataset, so this is a
+# config-name fix, not a change of benchmark. Everything else below is copied
+# verbatim from the stock task so the metric definition is untouched.
+tag:
+  - lambada
+task: lambada_openai_encfg
+dataset_path: EleutherAI/lambada_openai
+dataset_name: en
+output_type: loglikelihood
+test_split: test
+doc_to_text: "{{text.split(' ')[:-1]|join(' ')}}"
+doc_to_target: "{{' '+text.split(' ')[-1]}}"
+should_decontaminate: true
+doc_to_decontamination_query: "{{text}}"
+metric_list:
+  - metric: perplexity
+    aggregation: perplexity
+    higher_is_better: false
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0
