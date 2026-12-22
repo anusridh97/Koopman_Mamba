@@ -9,15 +9,15 @@ directory; nothing is typed in by hand.
 
 ## Main table
 
-| Model | Params | Held-out PPL | LAMBADA PPL | LAMBADA | HellaSwag | PIQA | ARC-E | ARC-C | WinoGrande | Avg-6 | BoolQ | OBQA |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| Echo 1.5B matched (ours) | 1,501,551,805 | 9.8835 | 10.70 | 50.92 | 63.12 | 74.97 | 76.30 | 44.88 | 62.83 | 62.17 | 59.39 | — |
-| Mamba-3 MIMO 1.5B | 1,497,082,880 | 9.7044 | 10.83 | 50.84 | 63.20 | 74.48 | 73.15 | 39.93 | 62.59 | 60.70 | 63.76 | — |
-| Mamba-3 SISO 1.5B | — | 10.0578 | 11.34 | 49.33 | 61.77 | 73.29 | 73.91 | 41.64 | 61.56 | 60.25 | 63.21 | — |
-| Echo 1.688B peer (ours, oversized) | 1,688,046,968 | 9.6930 | 10.27 | 50.94 | 64.24 | 75.19 | 76.14 | 44.20 | 61.56 | 62.04 | 64.13 | — |
-| Echo 440M matched (ours) | 444,535,352 | 12.6761 | 19.91 | 40.31 | 51.95 | 71.16 | 68.98 | 34.04 | 55.49 | 53.66 | 58.84 | — |
-| Mamba-3 MIMO 444M | — | 12.8569 | — | — | — | — | — | — | — | — | — | — |
-| Mamba-3 SISO 443M | — | 12.8578 | 17.25 | 43.55 | 52.10 | 70.13 | 68.48 | 34.39 | 56.67 | 54.22 | 55.47 | — |
+| Model | Params | Held-out PPL | LAMBADA PPL | LAMBADA | HellaSwag | PIQA | ARC-E | ARC-C | WinoGrande | Avg-6 | Avg-7 | BoolQ | OBQA |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Echo 1.5B matched (ours) | 1,501,551,805 | 9.8835 | 10.70 | 50.92 | 63.12 | 74.97 | 76.30 | 44.88 | 62.83 | 62.17 | 57.75 | 59.39 | 31.20 |
+| Mamba-3 MIMO 1.5B | 1,497,082,880 | 9.7044 | 10.83 | 50.84 | 63.20 | 74.48 | 73.15 | 39.93 | 62.59 | 60.70 | 56.71 | 63.76 | 32.80 |
+| Mamba-3 SISO 1.5B | 1,494,723,584 | 10.0578 | 11.34 | 49.33 | 61.77 | 73.29 | 73.91 | 41.64 | 61.56 | 60.25 | 56.44 | 63.21 | 33.60 |
+| Echo 1.688B peer (ours, oversized) | 1,688,046,968 | 9.6930 | 10.27 | 50.94 | 64.24 | 75.19 | 76.14 | 44.20 | 61.56 | 62.04 | 57.90 | 64.13 | 33.00 |
+| Echo 440M matched (ours) | 444,535,352 | 12.6761 | 19.91 | 40.31 | 51.95 | 71.16 | 68.98 | 34.04 | 55.49 | 53.66 | 50.08 | 58.84 | 28.60 |
+| Mamba-3 MIMO 444M | — | 12.8569 | 16.21 | 45.35 | 52.48 | 70.02 | 70.33 | 35.75 | 56.04 | 55.00 | 51.08 | 61.07 | 27.60 |
+| Mamba-3 SISO 443M | — | 12.8578 | 17.25 | 43.55 | 52.10 | 70.13 | 68.48 | 34.39 | 56.67 | 54.22 | 50.62 | 55.47 | 29.00 |
 
 - **Held-out PPL**: our FineWeb-Edu validation shard (documents 0–19,999 of
   `sample/100BT/000_00000.parquet`, 18,997,248 tokens, Llama-3.1 tokenizer),
@@ -25,9 +25,11 @@ directory; nothing is typed in by hand.
   Mamba-3 paper, which use a different held-out split — only to the other rows
   here.
 - **Downstream**: lm-eval 0.4.13, zero-shot, batch 16, max_length 2,048.
-  acc_norm for HellaSwag, ARC-C and OBQA; acc for the rest. Avg-6 = LAMBADA,
-  HellaSwag, PIQA, ARC-E, ARC-C, WinoGrande (the average used in every earlier
-  report). BoolQ and OBQA are reported but not averaged.
+  acc_norm for HellaSwag and ARC-C; acc for the rest, including OBQA (as in
+  the Mamba-3 paper, Table 3). Avg-6 = LAMBADA, HellaSwag, PIQA, ARC-E,
+  ARC-C, WinoGrande (the average used in every earlier report). Avg-7 adds
+  OBQA and is the definition of the paper's "Average" column. BoolQ is
+  reported but not averaged (the paper does not evaluate it).
 - **"Echo 1.688B peer"** is the first 1.5B-class run. It came out +12.76% over
   Mamba-3 MIMO 1.5B and is NOT a matched comparison; "Echo 1.5B matched"
   (+0.30%) is the run to cite.
@@ -71,14 +73,25 @@ withdrawn. A rerun with upstream is blocked for MIMO: the fixed-length
 right-padding the decode loop needs to avoid per-token kernel recompiles is
 exact for SISO but not for MIMO (logit difference 0.15).
 
+## Agreement with the Mamba-3 paper
+
+Our measurements of the released checkpoints track the paper's Table 3
+closely, which checks that the harness is set up the same way. Avg-7, ours vs
+paper: MIMO 1.5B 56.71 vs 57.6, SISO 1.5B 56.44 vs 56.4, MIMO 444M 51.08 vs
+51.0, SISO 443M 50.62 vs 49.8. The paper's ordering MIMO > SISO also holds at
+both sizes in our measurement, on both Avg-6 and Avg-7.
+
 ## Missing / pending
 
-- **OBQA**: running (Slurm job 650917) for all models; to be added here.
-- **Mamba-3 MIMO 444M downstream**: the run died with a CUDA illegal-address
-  error; perplexity is available.
+- **Mamba-3 SISO 1.5B RULER (2K)**: pad-equivalence gate passed (job 652647);
+  the 12-task array (job 652648) is queued.
+- **Mamba-3 MIMO RULER**: blocked, see above.
 - **Echo 440M RULER**: not completed.
-- **Param counts for the other Mamba-3 checkpoints**: not recorded here; only
-  MIMO 1.5B was measured.
+- **Param counts for Mamba-3 MIMO 444M and SISO 443M**: not recorded here.
+
+MIMO 444M downstream was rerun on 2026-12-20 at batch 8 with a fresh kernel
+cache after two batch-16 attempts (Sep 27) died with CUDA_ERROR_ILLEGAL_ADDRESS;
+the rerun completed without error. OBQA for all models ran on 2026-12-17.
 
 ## Training curves
 
