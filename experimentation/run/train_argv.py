@@ -218,6 +218,10 @@ def build_train_argv(spec: RunSpec, run_dir, *, world_size: int = 1,
     argv.append("--no_gradient_checkpointing")
     if spec.runtime.ddp and world_size > 1:
         argv.append("--ddp")
+        if spec.runtime.ddp_no_sync:
+            argv.append("--ddp_no_sync")
+        if spec.runtime.ddp_gradient_as_bucket_view:
+            argv.append("--ddp_gradient_as_bucket_view")
     if resume:
         argv.append("--resume")
     else:

@@ -43,8 +43,10 @@ numerics-only; dG/dM/dCv/dq flow through the (linear) prefix sums.
 """
 
 import torch
+import torch.nn.functional as F
 
 from koopman_lm.kernels.chunk_stats_exact import exact_stats
+from koopman_lm.kernels.lin_alg import exclusive_cumsum
 
 
 @torch.no_grad()
@@ -67,6 +69,9 @@ def prefix_inverse_factors(Gf):
 
 class SKACoreInvChol(torch.autograd.Function):
     """y = Cv P^T W^K P q with W = P M P^T, P = L^{-1} supplied, alpha == 1.
+
+    With Cv=None, return X_K = P^T W^K P q and accept its adjoint directly.
+    This lets a blocked readout supply dX_K without a dense Cv or dCv.
 
     Same math and gauge as factor_scan.SKACoreGivenL with the spectral clamp
     removed and every L-solve replaced by a matmul with the precomputed P. P is
@@ -93,7 +98,7 @@ class SKACoreInvChol(torch.autograd.Function):
         for _ in range(K):
             U.append(W @ U[-1])
         XK = Pt @ U[K]                     # un-whiten once
-        y = Cv @ XK
+        y = XK if Cv is None else Cv @ XK
         ctx.K = K
         ctx.save_for_backward(P, W, Cv, *U)
         return y
@@ -104,11 +109,13 @@ class SKACoreInvChol(torch.autograd.Function):
         P, W, Cv, *U = ctx.saved_tensors
         Pt = P.transpose(-1, -2)
 
-        XK = Pt @ U[K]
-        dCv = dY @ XK.transpose(-1, -2)
-
-        # R_K = L^{-1} (Cv^T dY)
-        R = P @ (Cv.transpose(-1, -2) @ dY)
+        if Cv is None:
+            dCv, dXK = None, dY
+        else:
+            XK = Pt @ U[K]
+            dCv = dY @ XK.transpose(-1, -2)
+            dXK = Cv.transpose(-1, -2) @ dY
+        R = P @ dXK
         dMw = torch.zeros_like(W)
         dGw = torch.zeros_like(W)
         for i in range(K, 0, -1):
@@ -129,7 +136,39 @@ def ska_core_inv_chol(G, M, Cv, q, P, K):
     return SKACoreInvChol.apply(G, M, Cv, q, P, K)
 
 
-def ska_exact_inverse_cholesky(x_n, zq_n, v_w, ridge, K):
+def blocked_value_readout(x, xk, vbar, block_size):
+    """Evaluate Y_t = (sum_{i<t} vbar_i x_i^T) X_{K,t}, including local writes.
+
+    See arXiv:2612.00246v1, Appendix C.7-C.8 for the readout and adjoints.
+    G, M and X_K still use all per-token prefixes. Only C is grouped:
+    save one r-by-p prefix per block plus a strictly causal local tile.
+    Autograd through the exclusive sum supplies the reverse block scan.
+    The change in summation order can change floating-point rounding.
+    """
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError("block_size must be a positive integer")
+    B, T, H, _ = x.shape
+    if not T:
+        return vbar + (x + xk).sum(-1, keepdim=True)
+    S = min(block_size, T)
+    pad = (-T) % S
+    blocks = (T + pad) // S
+
+    def tiles(a):
+        if pad:
+            a = F.pad(a, (0, 0, 0, 0, 0, pad))
+        return a.reshape(B, blocks, S, H, a.shape[-1]).transpose(2, 3)
+
+    keys, queries, values = tiles(x), tiles(xk), tiles(vbar)
+    keys_t = keys.transpose(-1, -2)
+    local = torch.tril(queries @ keys_t, diagonal=-1) @ values
+    if blocks > 1:
+        before = exclusive_cumsum(keys_t @ values, dim=1)
+        local = queries @ before + local
+    return local.transpose(2, 3).reshape(B, blocks * S, H, vbar.shape[-1])[:, :T]
+
+
+def ska_exact_inverse_cholesky(x_n, zq_n, v_w, ridge, K, *, readout_block_size=0):
     """Full small-rank path: exact per-token stats -> batched P -> matmul core.
 
     Inputs follow the v1.1 symmetric convention (see symmetric_key_value):
@@ -139,7 +178,12 @@ def ska_exact_inverse_cholesky(x_n, zq_n, v_w, ridge, K):
     Returns y (B,T,H,P): exact per-token-causal output (token t reads the
     exclusive prefix over ALL earlier tokens, including t-1).
     """
-    Gf, Mf, Cf, qf, (B, T, H, P) = exact_stats(x_n, x_n, zq_n, v_w, ridge)
+    if type(readout_block_size) is not int or readout_block_size < 0:
+        raise ValueError("readout_block_size must be a nonnegative integer")
+    Gf, Mf, Cf, qf, (B, T, H, P) = exact_stats(
+        x_n, x_n, zq_n, v_w, ridge, materialize_cv=(readout_block_size == 0))
     Pf = prefix_inverse_factors(Gf)
-    Y = ska_core_inv_chol(Gf, Mf, Cf, qf, Pf, K)          # (B*T*H, P, 1)
+    Y = ska_core_inv_chol(Gf, Mf, Cf, qf, Pf, K)
+    if readout_block_size:
+        return blocked_value_readout(x_n, Y.reshape_as(x_n), v_w, readout_block_size)
     return Y.reshape(B, T, H, P)

@@ -69,8 +69,8 @@ from koopman_lm.kernels.lin_alg import exclusive_cumsum
 
 
 
-def exact_stats(z, zb, zq, v, ridge):
-    """Per-token exclusive-prefix stats over the WHOLE history (no chunk gap)."""
+def exact_stats(z, zb, zq, v, ridge, *, materialize_cv=True):
+    """Exclusive prefixes. Skip both value tensors when the readout is blocked."""
     B, T, H, r = z.shape
     P = v.shape[-1]
     # per-token rank-1 contributions
@@ -81,17 +81,19 @@ def exact_stats(z, zb, zq, v, ridge):
     M_contrib = torch.zeros(B, T, H, r, r, dtype=z.dtype, device=z.device)
     if T > 1:
         M_contrib[:, 1:] = torch.einsum('bthr,bths->bthrs', zb[:, 1:], z[:, :-1])
-    C_contrib = torch.einsum('bthp,bthr->bthpr', v, zb)                 # (B,T,H,P,r)
+    if materialize_cv:
+        C_contrib = torch.einsum('bthp,bthr->bthpr', v, zb)
 
     eye = torch.eye(r, dtype=z.dtype, device=z.device)
     G = exclusive_cumsum(G_contrib, dim=1) + ridge * eye                    # (B,T,H,r,r)
     M = exclusive_cumsum(M_contrib, dim=1)
-    Cv = exclusive_cumsum(C_contrib, dim=1)                                 # (B,T,H,P,r)
+    if materialize_cv:
+        Cv = exclusive_cumsum(C_contrib, dim=1)
 
     N = B * T * H
     Gf = 0.5 * (G + G.transpose(-1, -2)).reshape(N, r, r) + 1e-4 * eye
     Mf = M.reshape(N, r, r)
-    Cf = Cv.reshape(N, P, r)
+    Cf = Cv.reshape(N, P, r) if materialize_cv else None
     qf = zq.reshape(N, r, 1)
     return Gf, Mf, Cf, qf, (B, T, H, P)
 

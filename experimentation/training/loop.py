@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -124,6 +125,17 @@ def run_training_loop(
     _win = log_window or {}
     running_loss = torch.tensor(float(_win.get("running_loss", 0.0)), device=device)
     loss_count = int(_win.get("loss_count", 0))
+
+    def checkpoint_window():
+        # Reading a CUDA scalar synchronizes the host. Only the writer needs
+        # this snapshot, and only when it is actually saving resume state.
+        return {"running_loss": float(running_loss.item()), "loss_count": int(loss_count)}
+
+    defer_reductions = (
+        is_ddp and getattr(args, "ddp_no_sync", False)
+        and args.gradient_accumulation_steps > 1
+        and isinstance(model, torch.nn.parallel.DistributedDataParallel)
+    )
     if t_start is None:
         t_start = time.time()
     # §6.5: keyed on the step the EPOCH began, never the current step. An
@@ -187,37 +199,25 @@ def run_training_loop(
         for batch in epoch_loader:
             if step >= args.max_steps: break
             ids, labels, lw, task_batch = _to_device(batch, device)
-            with autocast_ctx:
-                # §6.2 step one: the loss now comes from the TASK rather than
-                # being inlined here. Nothing else changes yet -- ShardTask's
-                # step_loss is `model(input_ids, labels, loss_weights)["loss"]`,
-                # pinned bit-identical to the two lines it replaces by
-                # code-tests/test_train_task.py.
-                #
-                # This is the seam the unification needs, and putting it in first
-                # while the loop is otherwise untouched means the risky part --
-                # collapsing three loops -- lands against a loop that already
-                # delegates, verified by the 4m golden curve rather than by
-                # inspection.
-                #
-                # §6.3: one line, before the forward. Every schedule is a pure
-                # function of global step, so this is also the whole of their
-                # resume support.
-                if applier is not None:
-                    sched_values = applier.apply(step)
-                # The loop still enters autocast; a task never manages precision.
-                raw_loss = task.step_loss(model, task_batch)
-                scaled_loss = raw_loss / args.gradient_accumulation_steps
-            # fp16 needs the loss scaled before backward, bf16 must not be.
-            # `amp_for` returns a scaler iff compute_precision is fp16, so the
-            # branch is derived, never configured. table2 is the only trainer
-            # that takes it -- and the only one exercising this path at all.
-            (scaler.scale(scaled_loss) if scaler is not None else scaled_loss).backward()
-            running_loss += raw_loss.detach(); loss_count += 1
-            last_loss = raw_loss.detach()
+            update_due = (micro_step + 1) % args.gradient_accumulation_steps == 0
+            # DDP prepares its reducer in forward. Both forward and backward
+            # must be inside no_sync until the final microbatch of the update.
+            sync_ctx = model.no_sync() if defer_reductions and not update_due else nullcontext()
+            with sync_ctx:
+                with autocast_ctx:
+                    if applier is not None:
+                        sched_values = applier.apply(step)
+                    raw_loss = task.step_loss(model, task_batch)
+                    scaled_loss = raw_loss / args.gradient_accumulation_steps
+                # Backward stays outside autocast, including on the fp16 path.
+                (scaler.scale(scaled_loss) if scaler is not None else scaled_loss).backward()
+            if is_main:
+                running_loss += raw_loss.detach()
+                loss_count += 1
+                last_loss = raw_loss.detach()
             tokens_seen += ids.numel(); micro_step += 1
             samples_consumed += ids.size(0)
-            if micro_step % args.gradient_accumulation_steps == 0:
+            if update_due:
                 # unscale_ BEFORE the clip, or the gradients are clipped while
                 # still scaled and the effective threshold silently becomes
                 # max_grad_norm * scale. It also may be called at most once per
@@ -331,10 +331,9 @@ def run_training_loop(
                             import wandb
                             wandb.log(gflow, step=step)
 
-                _window = {"running_loss": float(running_loss.item()),
-                           "loss_count": int(loss_count)}
-                if is_main and step > 0 and step % args.save_steps == 0:
-                    _save_all(step, epoch, samples_consumed, _window,
+                scheduled_save = is_main and step > 0 and step % args.save_steps == 0
+                if scheduled_save:
+                    _save_all(step, epoch, samples_consumed, checkpoint_window(),
                               epoch_start_step)
                 if preempt_flag is not None and preempt_flag.is_set():
                     # EVERY rank must leave the loop, not just the main one.
@@ -350,8 +349,9 @@ def run_training_loop(
                     # Only rank 0 writes; the rest just exit. No collective runs
                     # inside _save_all, so the others leaving first is safe.
                     if is_main:
-                        _save_all(step, epoch, samples_consumed, _window,
-                                  epoch_start_step)
+                        if not scheduled_save:
+                            _save_all(step, epoch, samples_consumed, checkpoint_window(),
+                                      epoch_start_step)
                         print(f"  SIGUSR1 received -- wrote resume.pt at step {step}, exiting cleanly")
                     preempted = True
                     break

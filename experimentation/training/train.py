@@ -342,7 +342,12 @@ def train(args):
 
     if is_ddp:
         model = torch.nn.parallel.DistributedDataParallel(
-            model, device_ids=[local_rank], find_unused_parameters=False)
+            model, device_ids=[local_rank], find_unused_parameters=False,
+            gradient_as_bucket_view=args.ddp_gradient_as_bucket_view)
+        if is_main:
+            print(f"  DDP: no_sync={args.ddp_no_sync}, "
+                  f"gradient_as_bucket_view={args.ddp_gradient_as_bucket_view}, "
+                  f"SKA readout block={cfg.ska_readout_block_size}", flush=True)
 
     if not args.data_dir:
         raise SystemExit("Run pretokenize.py first and pass --data_dir (dual-stream).")
@@ -705,6 +710,10 @@ def parse_args(argv=None):
     p.add_argument("--no_gradient_checkpointing", action="store_false", dest="gradient_checkpointing")
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--ddp", action="store_true", default=False)
+    p.add_argument("--ddp_no_sync", action="store_true",
+                   help="only synchronize gradients on the last microbatch of each update")
+    p.add_argument("--ddp_gradient_as_bucket_view", action="store_true",
+                   help="let DDP use its all-reduce buckets as gradient storage")
     p.add_argument("--logging_steps", type=int, default=10)
     p.add_argument("--diag_enable", action="store_true", default=False,
                    help="emit SKA health metrics (spectral radius, lambda_min, "

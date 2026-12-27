@@ -1,0 +1,9 @@
+# Opt-in comparison. Inherits the matched 100B recipe, including 64 ranks,
+# microbatch 2 and global batch 256. Start a fresh run after benchmarking.
+extends: ska-1p5b-matched.yaml
+name: ska-1p5b-matched-block64
+model:
+  ska_readout_block_size: 64
+runtime:
+  ddp_no_sync: true
+  ddp_gradient_as_bucket_view: true

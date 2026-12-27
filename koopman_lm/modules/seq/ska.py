@@ -110,8 +110,13 @@ class SKAModule(nn.Module):
                  exact_intrachunk=False, inverse_cholesky=False,
                  prefix_scan=False, prefix_scan_block_size=32,
                  prefix_scan_jitter=0.0, norm_clip_c=None,
-                 precision='fp32', beta_policy='learned'):
+                 precision='fp32', beta_policy='learned', readout_block_size=0):
         super().__init__()
+        if type(readout_block_size) is not int or readout_block_size < 0:
+            raise ValueError("readout_block_size must be a nonnegative integer")
+        if readout_block_size and (prefix_scan or not inverse_cholesky):
+            raise ValueError("blocked readout requires the inverse_cholesky path")
+        self.readout_block_size = readout_block_size
         if beta_policy not in BETA_POLICIES:
             raise ValueError(
                 f"SKAModule ska_beta_policy={beta_policy!r}; expected one of "
@@ -512,7 +517,8 @@ class SKAModule(nn.Module):
                 from koopman_lm.kernels.inverse_cholesky import (
                     ska_exact_inverse_cholesky)
                 Y = ska_exact_inverse_cholesky(
-                    x_n, zq_n, v_w, self.ridge_eps, self.power_K)  # (B,T,H,P)
+                    x_n, zq_n, v_w, self.ridge_eps, self.power_K,
+                    readout_block_size=self.readout_block_size)  # (B,T,H,P)
                 gamma_apply = self._resolve_gamma()
                 if isinstance(gamma_apply, float):
                     if gamma_apply != 1.0:

@@ -45,6 +45,7 @@ BETA_POLICIES = frozenset({"learned", "one", "head_scalar", "linear"})
 #: that would omit a value no archived run held.
 IDENTITY_TRANSPARENT_DEFAULTS = {
     "ska_beta_policy": "learned",
+    "ska_readout_block_size": 0,
 }
 
 
@@ -288,8 +289,15 @@ class KoopmanLMConfig:
     # Training
     max_seq_len: int = 8192
     tie_embeddings: bool = True
+    # Only factor the value readout into blocks. Zero preserves the dense
+    # reduction order and the identities of existing configs/checkpoints.
+    ska_readout_block_size: int = 0
 
     def __post_init__(self):
+        if type(self.ska_readout_block_size) is not int or self.ska_readout_block_size < 0:
+            raise ValueError("ska_readout_block_size must be a nonnegative integer")
+        if self.ska_readout_block_size and not self.ska_inverse_cholesky:
+            raise ValueError("ska_readout_block_size requires ska_inverse_cholesky")
         if self.ska_layer_indices is None:
             object.__setattr__(self, "ska_layer_indices", (4, 8, 12, 16, 20, 23))
 

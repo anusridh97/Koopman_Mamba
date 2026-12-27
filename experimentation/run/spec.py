@@ -179,8 +179,17 @@ class RuntimeSpec:
     # H100 80GB, compute capability 9.0 (sm_90). Marlowe has NO B200/sm_100
     # nodes -- scripts/train_50m.sh's TORCH_CUDA_ARCH_LIST=10.0 is a bug.
     gpu_arch: str = "9.0"
+    # Both optional so existing specs keep their DDP behavior. no_sync changes
+    # reduction order, so use a separate run directory for comparisons.
+    ddp_no_sync: bool = False
+    ddp_gradient_as_bucket_view: bool = False
 
     def __post_init__(self):
+        for flag in ("ddp_no_sync", "ddp_gradient_as_bucket_view"):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f"runtime.{flag} must be a boolean")
+            if getattr(self, flag) and not self.ddp:
+                raise ValueError(f"runtime.{flag} requires runtime.ddp")
         # DEPRECATED, not deleted (precision design 6): model.compute_precision
         # supersedes this. It stays because RuntimeSpec(**d) raises on unknown
         # keys, and every materialized spec.yaml on scratch sets it -- which
