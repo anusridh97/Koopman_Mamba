@@ -1,0 +1,33 @@
+Matched 1.5B SKA benchmark, 2026-12-27
+Linux x86_64, NVIDIA H200 (139.8 GiB visible to PyTorch), compute capability 9.0
+One GPU for timing and profiling. Eight H200s on one NVLink node for DDP verification.
+NVIDIA driver 580.196.07
+CUDA toolkit 12.8, nvcc 12.8.93
+G++ 13.3.0
+Python 3.11.18
+PyTorch 2.8.0+cu128
+mamba-ssm 2.3.2.post1+cu12torch2.8cxx11abiTRUE
+causal-conv1d 1.7.0+cu12torch2.8cxx11abiTRUE
+Nsight Systems 2026.3.2.476-263238834031v0
+datasets==5.0.1
+einops==0.8.2
+ninja==1.13.2
+numpy==2.4.6
+nvidia-nccl-cu12==2.27.3
+optuna==5.1.0
+pytest==9.2.0
+PyYAML==6.0.5
+safetensors==0.8.0
+transformers==4.57.6
+triton==3.4.0
+wandb==0.32.0
+
+TORCH_CUDA_ARCH_LIST=9.0
+CUBLAS_WORKSPACE_CONFIG=:4096:8
+MAX_JOBS=2
+OMP_NUM_THREADS=1
+PYTHONUNBUFFERED=1
+
+Separate extension and Triton caches for each GPU phase.
+The probe enabled deterministic algorithms in warn-only mode.
+Mamba used its deterministic default without cached Triton autotuning.
