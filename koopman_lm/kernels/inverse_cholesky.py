@@ -49,8 +49,23 @@ from koopman_lm.kernels.chunk_stats_exact import exact_stats
 from koopman_lm.kernels.lin_alg import exclusive_cumsum
 
 
+def _stage_flags(flags):
+    """Start a small D2H transfer. Wait only for the copy when consuming it."""
+    if not flags.is_cuda:
+        return lambda: flags
+    host = torch.empty_like(flags, device="cpu", pin_memory=True)
+    host.copy_(flags, non_blocking=True)
+    ready = torch.cuda.current_stream(flags.device).record_event()
+
+    def read():
+        ready.synchronize()
+        return host
+
+    return read
+
+
 @torch.no_grad()
-def prefix_inverse_factors(Gf):
+def prefix_inverse_factors(Gf, *, overlap=False):
     """Batched inverse Cholesky factors P = L^{-1} of SPD Gf (N, r, r).
 
     Numerics-only (no_grad): the factor is never differentiated. Uses the same
@@ -60,9 +75,19 @@ def prefix_inverse_factors(Gf):
     N, r, _ = Gf.shape
     eye = torch.eye(r, dtype=Gf.dtype, device=Gf.device)
     L, info = torch.linalg.cholesky_ex(Gf)
-    if bool((info > 0).any()):
+    failed = info > 0
+    if overlap:
+        # The fused route can enqueue the common solve before inspecting
+        # the retry flag. Never solve a failed factor. Preserve L's strides
+        # and retry the original full batch only if jitter is needed.
+        retry = _stage_flags(failed.any())
+        torch.where(failed[:, None, None], eye, L, out=L)
+        P = torch.linalg.solve_triangular(L, eye.expand(N, r, r), upper=False)
+        if not bool(retry()):
+            return P
+    if overlap or bool(failed.any()):
         Lj, _ = torch.linalg.cholesky_ex(Gf + 1e-4 * eye)
-        L = torch.where((info > 0).reshape(-1, 1, 1), Lj, L)
+        L = torch.where(failed.reshape(-1, 1, 1), Lj, L)
     P = torch.linalg.solve_triangular(L, eye.expand(N, r, r), upper=False)
     return P
 
@@ -154,17 +179,22 @@ def blocked_value_readout(x, xk, vbar, block_size):
     pad = (-T) % S
     blocks = (T + pad) // S
 
-    def tiles(a):
+    def tiles(a, *, transpose=False):
         if pad:
             a = F.pad(a, (0, 0, 0, 0, 0, pad))
-        return a.reshape(B, blocks, S, H, a.shape[-1]).transpose(2, 3)
+        a = a.reshape(B, blocks, S, H, a.shape[-1]).transpose(2, 3)
+        # Match matmul's batch flattening once per operand, after the key
+        # transpose. This preserves the original GEMM strides, including
+        # single-head layouts where flattening is already a view.
+        return (a.mT if transpose else a).flatten(0, 2)
 
-    keys, queries, values = tiles(x), tiles(xk), tiles(vbar)
-    keys_t = keys.transpose(-1, -2)
+    keys_t, queries, values = tiles(x, transpose=True), tiles(xk), tiles(vbar)
     local = torch.tril(queries @ keys_t, diagonal=-1) @ values
     if blocks > 1:
-        before = exclusive_cumsum(keys_t @ values, dim=1)
-        local = queries @ before + local
+        writes = (keys_t @ values).unflatten(0, (B, blocks, H))
+        before = exclusive_cumsum(writes, dim=1)
+        local = queries @ before.flatten(0, 2) + local
+    local = local.unflatten(0, (B, blocks, H))
     return local.transpose(2, 3).reshape(B, blocks * S, H, vbar.shape[-1])[:, :T]
 
 

@@ -12,6 +12,7 @@ from experimentation.run.train_argv import build_train_argv, write_model_config
 from koopman_lm.config import build_config, config_hash
 from koopman_lm.kernels.chunk_stats import causal_normalize, symmetric_key_value
 from koopman_lm.kernels.inverse_cholesky import blocked_value_readout, ska_exact_inverse_cholesky
+from koopman_lm.kernels.lin_alg import exclusive_cumsum
 from koopman_lm.modules.seq.ska_block import SKABlock
 
 pytestmark = pytest.mark.correctness
@@ -49,6 +50,43 @@ def test_readout_gradcheck():
     assert torch.autograd.gradcheck(
         lambda *args: blocked_value_readout(*args, 3),
         tuple(a.requires_grad_() for a in inputs))
+
+
+def _unpacked_readout(x, xk, vbar, size):
+    """Pre-packing readout from bd2f263, with separate matmul batch reshapes."""
+    b, t, h, _ = x.shape
+    size = min(size, t)
+    pad = (-t) % size
+    blocks = (t + pad) // size
+
+    def tiles(a):
+        if pad:
+            a = torch.nn.functional.pad(a, (0, 0, 0, 0, 0, pad))
+        return a.reshape(b, blocks, size, h, a.shape[-1]).transpose(2, 3)
+
+    kt, q, v = tiles(x).mT, tiles(xk), tiles(vbar)
+    y = torch.tril(q @ kt, diagonal=-1) @ v
+    if blocks > 1:
+        y = q @ exclusive_cumsum(kt @ v, dim=1) + y
+    return y.transpose(2, 3).reshape(b, blocks * size, h, vbar.shape[-1])[:, :t]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("length,heads", [(17, 1), (129, 8), (2048, 8)])
+def test_packed_readout_bitwise(device, length, heads):
+    inputs, dy = _inputs(length, torch.float32, B=2, H=heads, rank=32, width=180)
+    leaves = [a.to(device).requires_grad_() for a in inputs]
+    dy = dy.to(device)
+
+    def evaluate(fn):
+        y = fn(*leaves, 64)
+        return y.detach(), *torch.autograd.grad(y, leaves, dy)
+
+    old = evaluate(_unpacked_readout)
+    new = evaluate(blocked_value_readout)
+    for name, a, b in zip(("y", "dx", "dxk", "dvbar"), old, new):
+        assert torch.isfinite(b).all(), name
+        assert torch.equal(a.view(torch.int32), b.view(torch.int32)), name
 
 
 @pytest.mark.parametrize("write", [0, 3, 4, 7, 8])

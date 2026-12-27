@@ -32,6 +32,12 @@ def test_probe_plans():
     assert args.readout_block_size == 64
 
 
+def test_nsight_capture_requires_a_single_size():
+    assert probe._parse_args(_CONFIG + ["--pdbs", "2", "--nsys"], 8).nsys
+    with pytest.raises(SystemExit):
+        probe._parse_args(_CONFIG + ["--nsys"], 1)
+
+
 @pytest.mark.parametrize("extra", [
     ["--pdbs", "1,2"], ["--pdbs", "0"], ["--pdbs", "3", "--effective-batch", "256"],
     ["--pdbs", "4", "--steps", "0"], ["--pdbs", "4", "--warmup", "0"],
@@ -92,18 +98,30 @@ def test_probe_uses_shard_loss_and_syncs_final_microbatch(defer, accum):
                             for i in range(accum) for op in ("forward", "backward")]
 
 
-def test_probe_reports_slowest_rank_and_resets_peak_after_warmup(monkeypatch):
-    args = SimpleNamespace(seq=4, warmup=2, steps=3, no_sync=False)
+@pytest.mark.parametrize("capture", [False, True])
+def test_probe_reports_slowest_rank_and_resets_peak_after_warmup(monkeypatch, capture):
+    args = SimpleNamespace(seq=4, warmup=2, steps=3, no_sync=False, nsys=capture)
     model = _ProbeModel()
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
     resets = []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    timeline = []
+
+    @contextmanager
+    def mark(name="capture"):
+        timeline.append((name, len(model.events)))
+        yield
+        timeline.append((f"end_{name}", len(model.events)))
+
+    monkeypatch.setattr(torch.cuda.profiler, "profile", mark)
+    monkeypatch.setattr(torch.cuda.nvtx, "range", mark)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: timeline.append(("sync", len(model.events))))
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: resets.append(len(model.events)))
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 2**30)
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: 3 * 2**30)
     monkeypatch.setattr(probe.dist, "barrier", lambda: None)
 
     def reduce_max(metrics, op):
+        timeline.append(("metrics", len(model.events)))
         assert op == probe.dist.ReduceOp.MAX
         peer = metrics.new_tensor([30., 2 * 2**30, 2 * 2**30, 5 * 2**30, 0.])
         metrics.copy_(torch.maximum(metrics, peer))
@@ -113,3 +131,13 @@ def test_probe_reports_slowest_rank_and_resets_peak_after_warmup(monkeypatch):
                            nullcontext(), 2, 1, 0, 2, "cpu")
     assert resets == [0, 4]
     assert stats == (10., 2., 3., 5.)
+    if capture:
+        assert timeline == [
+            ("sync", 4), ("capture", 4),
+            ("update_1", 4), ("end_update_1", 6),
+            ("update_2", 6), ("end_update_2", 8),
+            ("update_3", 8), ("end_update_3", 10),
+            ("sync", 10), ("end_capture", 10), ("metrics", 10),
+        ]
+    else:
+        assert timeline == [("sync", 4), ("sync", 10), ("metrics", 10)]

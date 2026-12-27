@@ -135,8 +135,19 @@ def test_real_cuda_forward_and_adjoint(size):
             block._tiles(x, size), block._tiles(block._previous(x), size), .008)
         assert not mask.any()
         rhs = block._tiles(q[:, 64:], size).flatten(0, 2)
+        kernel = block._extension().apply_block
+        rows = sum(k + 1 for k in range(1, size))
+        cache = rhs.new_full((len(rhs), rows, 32), float("nan"))
+        with pytest.raises(RuntimeError, match="coefficient cache"):
+            kernel(p, w, u, rhs, False, cache[:, :-1].contiguous())
         for trans in (False, True):
-            actual = block._extension().apply_block(p, w, u, rhs, trans)
+            if trans:
+                rhs = torch.randn_like(rhs)
+            actual = kernel(p, w, u, rhs, trans)
+            cached = kernel(p, w, u, rhs, trans, cache)
+            assert torch.isfinite(cache).all()
+            for a, b in zip(actual, cached):
+                assert torch.equal(a.view(torch.int32), b.view(torch.int32))
             expected = _compact(*(a.double() for a in (p, w, u, rhs)), trans)
             for a, b in zip(actual, expected):
                 assert (a.double() - b).norm() < 2e-5 * b.norm()
@@ -189,7 +200,7 @@ def _old_fallback(x, q, size, kernel):
     p, w, u, mask = block._boundary(
         block._tiles(x, size), block._tiles(block._previous(x), size), .008)
     assert mask.any()
-    tail = block._BlockCore.apply(x, q, p, w, u, kernel)
+    tail = block._BlockCore.apply(x, q, p, w, u, kernel, False)
     ref = block._reference(x, q, .008)
     mask = mask.view(x.shape[0], -1, x.shape[2], 1).repeat_interleave(size, 1)
     return torch.cat((ref[:, :64], torch.where(
@@ -210,22 +221,23 @@ def test_selective_repair_matches_previous_forward_and_backward(size, device, mo
     kernel = block._extension().apply_block if device == "cuda" else _compact
     original = block._boundary
 
-    def forced(keys, prev, ridge):
+    def forced(keys, prev, ridge, *, stage_mask=False):
         p, w, u, mask = original(keys, prev, ridge)
         assert not mask.any()
         forced = torch.zeros((2, 5, 3), dtype=torch.bool, device=device)
         forced[0, 0, 1] = forced[0, 3, 1] = True
         forced[1, 1, 2] = forced[1, 4, 0] = True
         mask = forced.flatten()
-        return (*(t.masked_fill(mask[:, None, None], 0.) for t in (p, w, u)), mask)
+        result = block._stage_flags(mask) if stage_mask else mask
+        return (*(t.masked_fill(mask[:, None, None], 0.) for t in (p, w, u)), result)
 
     monkeypatch.setattr(block, "_boundary", forced)
     factors = []
     factor = inv.prefix_inverse_factors
 
-    def counted(g):
+    def counted(g, **kwargs):
         factors.append(g.shape[0])
-        return factor(g)
+        return factor(g, **kwargs)
 
     monkeypatch.setattr(inv, "prefix_inverse_factors", counted)
 
@@ -257,14 +269,14 @@ def test_repair_only_solves_the_real_flagged_queries_at_matched_shape(monkeypatc
     mask = torch.zeros(2, 248, 8, dtype=torch.bool)
     mask[0, :5, 0] = True
     # Isolate the routing cost. No padded or clean query may be factored.
-    monkeypatch.setattr(block, "_boundary", lambda *args: (
-        None, None, torch.empty(0, 8, 32), mask.flatten()))
+    monkeypatch.setattr(block, "_boundary", lambda *args, **kwargs: (
+        None, None, torch.empty(0, 8, 32), block._stage_flags(mask.flatten())))
     sizes = []
     factor = inv.prefix_inverse_factors
 
-    def counted(g):
+    def counted(g, **kwargs):
         sizes.append(g.shape[0])
-        return factor(g)
+        return factor(g, **kwargs)
 
     monkeypatch.setattr(inv, "prefix_inverse_factors", counted)
     stats = CholStats()
@@ -290,3 +302,75 @@ def test_no_fallback_count_or_repair_for_short_prefixes(monkeypatch):
         assert stats == CholStats()
         block._hybrid(x, q, .008, 8, _compact)
     assert stats == CholStats(0, 8, 0, 1)
+
+
+@pytest.mark.parametrize("size", [4, 8, 16])
+def test_mask_order_and_cache_lifetime(size, monkeypatch):
+    (x, q, _), _ = _inputs(99, torch.float32, batch=2, heads=2)
+    log = []
+
+    def stage(mask):
+        log.append("copy")
+
+        def read():
+            log.append("read")
+            return mask
+
+        return read
+
+    def kernel(p, w, u, rhs, transpose, cache=None):
+        log.append(("adjoint" if transpose else "forward", cache is not None))
+        if cache is not None:
+            assert cache.shape == (len(rhs), sum(k + 1 for k in range(1, size)), 32)
+            assert cache.dtype == torch.float32
+            if transpose:
+                assert (cache == 17).all()
+            else:
+                cache.fill_(17)
+        return _compact(p, w, u, rhs, transpose)
+
+    monkeypatch.setattr(block, "_stage_flags", stage)
+    x.requires_grad_()
+    with torch.no_grad():
+        block._hybrid(x, q, .008, size, kernel, cache_coefficients=True)
+    assert log == ["copy", ("forward", False), "read"]
+    log.clear()
+    y = block._hybrid(x, q, .008, size, kernel, cache_coefficients=True)
+    y.sum().backward()
+    assert log == ["copy", ("forward", True), "read", ("adjoint", True)]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("retry", [False, True])
+def test_overlapped_jitter_bitwise(device, retry):
+    from koopman_lm.kernels.inverse_cholesky import prefix_inverse_factors
+
+    a = torch.randn(17, 32, 32, generator=torch.Generator().manual_seed(17)).to(device)
+    grams = a @ a.mT + .008 * torch.eye(32, device=device)
+    if retry:
+        grams[1] = torch.eye(32, device=device)
+        grams[1, -1, -1] = -1e-5
+    expected = prefix_inverse_factors(grams)
+    actual = prefix_inverse_factors(grams, overlap=True)
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_bitwise_verifier_rejects_signed_zero_single_bits_and_nonfinite(dtype):
+    from scripts.check_chol_bitwise import identical
+
+    original = torch.tensor([0., 1.], dtype=dtype)
+    identical("unchanged", original, original.clone())
+    for i in (0, 1):
+        changed = original.clone()
+        if i == 0:
+            changed[0] = -0.
+        else:
+            changed.view(torch.uint8)[original.element_size()] ^= 1
+        with pytest.raises(AssertionError, match="1/2 elements"):
+            identical("mismatch", original, changed)
+    for bad in (float("nan"), float("inf")):
+        t = torch.tensor(bad, dtype=dtype)
+        with pytest.raises(AssertionError, match="nonfinite"):
+            identical("nonfinite", t, t)

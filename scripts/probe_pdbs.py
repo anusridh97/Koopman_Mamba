@@ -45,6 +45,8 @@ def _parse_args(argv, world):
     ap.add_argument("--seq", type=int, default=2048)
     ap.add_argument("--steps", type=int, default=6, help="timed optimizer steps")
     ap.add_argument("--warmup", type=int, default=2, help="untimed optimizer steps")
+    ap.add_argument("--nsys", action="store_true",
+                    help="capture only timed updates with Nsight Systems --capture-range=cudaProfilerApi")
     ap.add_argument("--effective-batch", type=int, help="global sequences per update (default: one microstep)")
     ap.add_argument("--no-sync", action="store_true", help="sync DDP only on the final microstep")
     ap.add_argument("--gradient-as-bucket-view", action="store_true")
@@ -61,6 +63,8 @@ def _parse_args(argv, world):
         ap.error("world size, sequence length, steps, warmup and microbatches must be positive")
     if world > 1 and len(sizes) != 1:
         ap.error("use one --pdbs size per torchrun so an OOM cannot strand other ranks")
+    if args.nsys and len(sizes) != 1:
+        ap.error("use one --pdbs size per Nsight Systems capture")
     if world == 1 and (args.no_sync or args.gradient_as_bucket_view):
         ap.error("DDP options require a distributed run")
     if args.readout_block_size is not None and args.readout_block_size < 0:
@@ -107,10 +111,12 @@ def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world
     batches = _shard_batches(pdbs, accum, args.seq, cfg.vocab_size, rank, world, device)
     finite = torch.ones((), dtype=torch.bool, device=device)
     torch.cuda.reset_peak_memory_stats(device)
-    def run_steps(count, chol=None):
-        for _ in range(count):
-            norm = _step(model, task, opt, batches, autocast_ctx, args.no_sync, chol)
-            finite.logical_and_(torch.isfinite(norm))
+
+    def run_steps(count, chol=None, annotate=False):
+        for i in range(count):
+            with torch.cuda.nvtx.range(f"update_{i + 1}") if annotate else nullcontext():
+                norm = _step(model, task, opt, batches, autocast_ctx, args.no_sync, chol)
+                finite.logical_and_(torch.isfinite(norm))
 
     run_steps(args.warmup)
     torch.cuda.synchronize(device)
@@ -119,10 +125,12 @@ def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world
         dist.barrier()
     chol = CholStats() if getattr(cfg, "ska_chol_block_size", 0) else None
     torch.cuda.reset_peak_memory_stats(device)
-    start = time.perf_counter()
-    run_steps(args.steps, chol)
-    torch.cuda.synchronize(device)
-    duration = time.perf_counter() - start
+    capture = getattr(args, "nsys", False)
+    with torch.cuda.profiler.profile() if capture else nullcontext():
+        start = time.perf_counter()
+        run_steps(args.steps, chol, annotate=capture)
+        torch.cuda.synchronize(device)
+        duration = time.perf_counter() - start
     peak = torch.cuda.max_memory_allocated(device)
     reserved = torch.cuda.max_memory_reserved(device)
     # Only reduce metrics after timing. Max duration accounts for slow ranks,

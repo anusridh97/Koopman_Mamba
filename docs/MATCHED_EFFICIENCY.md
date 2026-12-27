@@ -94,14 +94,15 @@ OUT_DIR="$PWD/chol-$(date +%Y%m%d-%H%M%S)" bash scripts/check_chol_h200.sh all
 ```
 
 Use `verify` or `bench` in place of `all` to run individual phases. The
-script builds the extension once for SM90. A failed numerical test stops
-the combined command. The single-GPU tests compare CUDA against an independent
+script builds for SM90 before timing. Verification requires the previous
+fused commit as described below. A failed numerical test stops the combined
+command. The single-GPU tests compare CUDA against an independent
 FP64 compact recurrence, then check output and all input gradients against
 the original dense FP32 path at T=2048. The eight-rank BF16 check compares
 the matched SKA residual, residual input gradients and DDP parameter gradients
 over two microbatches with the same weights and rank-specific inputs. The
 relative L2 thresholds are 3e-4 for FP32 full-head parity and 1e-2 for BF16.
-These tests measure local agreement, not long-run loss-curve equivalence.
+These thresholds apply only to the dense comparison.
 
 The four 1.5B synthetic runs hold the microbatch, initialization, synthetic
 examples, sequence length and global batch fixed. The default is 2 sequences
@@ -126,6 +127,62 @@ Two conservative heuristics flag a later tile if tr(G^-1) exceeds 32 or
 tr(G) tr(G^-1) exceeds 32^3. Failed factorizations are also flagged. The
 guard checks only prior keys. Its thresholds are empirical. Review measured
 performance before using the training config.
+
+### Bitwise check and paired throughput on eight H200s
+
+The four scheduling and storage changes target the fused path at
+[`bd2f263`](https://github.com/anusridh97/Koopman_Mamba/commit/bd2f263824b7508e74242e7d31fa7e2fd2ccecb6).
+Run this sequence from the updated checkout on one eight-GPU node. Load
+Nsight Systems so `nsys` is on PATH. For a shallow checkout, fetch that
+commit or export `CHOL_BASELINE_DIR` pointing at an unpacked copy of it.
+The verifier checks the hashes of the three reference kernel files before
+loading them. The working tree stays in place.
+
+```bash
+export OUT_DIR="$PWD/h200-$(date +%Y%m%d-%H%M%S)"
+bash scripts/check_chol_h200.sh verify &&
+  bash scripts/check_chol_h200.sh compare &&
+  bash scripts/check_chol_h200.sh profile
+```
+
+- `verify` compares raw bits, including signed zeros, and rejects nonfinite
+  tensors. `bitwise.log` covers FP32 X_K, Y and gradients of X_K, keys,
+  queries and gated values at B=2, T=2048, H=8, S=4/8/16, three seeds,
+  mixed fallback with a partial tile, jitter retry and a BF16 SKA block.
+  `ddp-bitwise.log` checks the matched S=8 block on every rank, including
+  local and reduced parameter gradients across two microbatches. Both
+  comparisons require identical fallback counts. The separate checks in
+  `parity.log` and `ddp.log` still cover agreement with the dense algorithm.
+- `compare` times the previous and current fused implementations in separate
+  eight-rank launches with the same probe, model, seeds and DDP settings.
+  Read `summary.txt` for tokens/s, seconds/update, peak allocated GiB/GPU
+  and the ratio of baseline to current seconds/update. Check the fallback
+  counts in `baseline.log` and `fused.log`. Use these unprofiled runs for
+  throughput. The synthetic probe excludes the input pipeline.
+- `profile` records the current fused run after five warmup updates. The
+  default capture covers two updates. Set `STEPS` on this command to adjust
+  the capture length. The launcher wraps each rank with
+  [Nsight Systems](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)
+  using `nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none
+  --capture-range=cudaProfilerApi --capture-range-end=stop`. It writes
+  `fused-rank0.nsys-rep` through `fused-rank7.nsys-rep` in `OUT_DIR`.
+  Open the NVTX update ranges and compare host event waits, gaps between
+  kernels, the two Cholesky launches and exposed NCCL time across ranks.
+
+The guard mask is copied to pinned host memory before the lag products
+and compact kernel. A stream event protects the CPU read. The warm and
+repair paths also stage the jitter flag and queue the triangular solve
+with failed factors replaced by identity. If jitter is needed, the
+tentative result is discarded and the original batch retry runs. Either
+event can still block the host if it reaches the decision early.
+
+The CUDA block cooperatively stages P and W in two padded 32-by-33 arrays
+(8,448 bytes of shared memory). Training retains only the active FP32 q
+columns and inverse diagonals for the adjoint. At S=8 this adds 35 rows
+of 32 floats per tile, or 16.95 MiB per layer at the default microbatch.
+No cache is allocated under `no_grad`. The readout flattens each operand's
+batch dimensions once and keeps the original matrix layouts and scan order.
+Measure both peak allocation and throughput when choosing a microbatch.
 
 ### Fallback work and counters
 

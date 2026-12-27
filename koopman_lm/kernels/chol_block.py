@@ -17,13 +17,14 @@ import torch
 import torch.nn.functional as F
 
 from .chol_stats import record_fallback
+from .inverse_cholesky import _stage_flags
 from .lin_alg import exclusive_cumsum
 
 
 @lru_cache(maxsize=1)
 def _extension():
     from torch.utils.cpp_extension import load
-    return load(name="ska_chol_block_r32_v1",
+    return load(name="ska_chol_block_r32_v2",
                 sources=[str(Path(__file__).with_name("csrc") / "chol_block.cu")],
                 extra_cuda_cflags=["-O3", "-std=c++17", "-lineinfo"],
                 extra_cflags=["-O3", "-std=c++17"], with_cuda=True)
@@ -50,7 +51,7 @@ _WARM = 64
 
 
 @torch.no_grad()
-def _boundary(keys, prev, ridge):
+def _boundary(keys, prev, ridge, *, stage_mask=False):
     start = _WARM // keys.shape[-2]
 
     rank = keys.shape[-1]
@@ -58,7 +59,6 @@ def _boundary(keys, prev, ridge):
     g = exclusive_cumsum(keys.mT @ keys, 1) + ridge * eye
     g = g[:, start:].reshape(-1, rank, rank)
     g = (g + g.mT) * 0.5 + 1e-4 * eye
-    m = exclusive_cumsum(keys.mT @ prev, 1)[:, start:].reshape(-1, rank, rank)
     lower, info = torch.linalg.cholesky_ex(g)
     # Never send an invalid factor to the triangular solve.
     lower = torch.where((info != 0)[:, None, None], eye, lower)
@@ -69,12 +69,15 @@ def _boundary(keys, prev, ridge):
     energy = p.square().sum((-1, -2))
     cond = energy * g.diagonal(dim1=-2, dim2=-1).sum(-1)
     unsafe = (info != 0) | ~(energy <= rank) | ~(cond <= rank**3)
+    # Queue the mask before all independent lag, whitening and kernel work.
+    mask = _stage_flags(unsafe) if stage_mask else unsafe
     p = p.masked_fill(unsafe[:, None, None], 0.)
+    m = exclusive_cumsum(keys.mT @ prev, 1)[:, start:].reshape(-1, rank, rank)
     w = p @ m @ p.mT
     # Row 0 is the key just before this block. The last current key is
     # needed only by the next block, never by a query in this block.
     u = prev[:, start:].flatten(0, 2) @ p.mT
-    return p.contiguous(), w.contiguous(), u.contiguous(), unsafe
+    return p.contiguous(), w.contiguous(), u.contiguous(), mask
 
 
 def _suffix(x):
@@ -105,20 +108,25 @@ def _key_gradient(x, prev, a, b, c, d, length):
 
 class _BlockCore(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, q, p, w, u, kernel):
-        rhs = _tiles(q[:, _WARM:], u.shape[1])
-        a, b = kernel(p, w, u, rhs.flatten(0, 2), False)
-        ctx.save_for_backward(x, p, w, u, a, b)
+    def forward(ctx, x, q, p, w, u, kernel, cache_coefficients):
+        n, size, rank = u.shape
+        rhs = _tiles(q[:, _WARM:], size)
+        # One FP32 row per active q column plus one inv_d for k=1..S-1.
+        cache = ()
+        if cache_coefficients:
+            cache = (u.new_empty(n, (size - 1) * (size + 2) // 2, rank),)
+        a, b = kernel(p, w, u, rhs.flatten(0, 2), False, *cache)
+        ctx.save_for_backward(x, p, w, u, a, b, *cache)
         ctx.kernel = kernel
         return _tokens(b.reshape_as(rhs), x.shape[1] - _WARM)
 
     @staticmethod
     def backward(ctx, grad):
-        x, p, w, u, a, b = ctx.saved_tensors
+        x, p, w, u, a, b, *cache = ctx.saved_tensors
         size = u.shape[1]
         with torch.autocast(x.device.type, enabled=False):
             # c = G_t^-1 grad, d = G_t^-1 M_t^T c.
-            c, d = ctx.kernel(p, w, u, _tiles(grad, size).flatten(0, 2), True)
+            c, d = ctx.kernel(p, w, u, _tiles(grad, size).flatten(0, 2), True, *cache)
             keys = _tiles(x, size)
             # Early keys still receive gradients from all later queries.
             # Pad only the adjoint contributions of the dense query prefix.
@@ -128,14 +136,15 @@ class _BlockCore(torch.autograd.Function):
 
             a, b, c, d = (extend(t) for t in (a, b, c, d))
             dx = _key_gradient(keys, _tiles(_previous(x), size), a, b, c, d, x.shape[1])
-            return dx, _tokens(d, x.shape[1]), None, None, None, None
+            return dx, _tokens(d, x.shape[1]), None, None, None, None, None
 
 
 def _reference(x, q, ridge):
     from .inverse_cholesky import exact_stats, prefix_inverse_factors, ska_core_inv_chol
 
     g, m, _, query, _ = exact_stats(x, x, q, x, ridge, materialize_cv=False)
-    return ska_core_inv_chol(g, m, None, query, prefix_inverse_factors(g), 1).reshape_as(q)
+    p = prefix_inverse_factors(g, overlap=g.is_cuda)
+    return ska_core_inv_chol(g, m, None, query, p, 1).reshape_as(q)
 
 
 def _repair(x, q, tail, ridge, size, flagged):
@@ -180,22 +189,23 @@ def _repair(x, q, tail, ridge, size, flagged):
     g = torch.cat(grams) + ridge * eye
     g = (g + g.mT) * 0.5 + 1e-4 * eye
     query = q.reshape(-1, rank).index_select(0, idx).unsqueeze(-1)
-    y = ska_core_inv_chol(g, torch.cat(lags), None, query, prefix_inverse_factors(g), 1)
+    p = prefix_inverse_factors(g, overlap=g.is_cuda)
+    y = ska_core_inv_chol(g, torch.cat(lags), None, query, p, 1)
     # Every warm row is overwritten. index_copy also suppresses gradients
     # through the replaced compact reads, never through their earlier keys.
     out = F.pad(tail, (0, 0, 0, 0, _WARM, 0))
     return out.reshape(-1, rank).index_copy(0, idx, y.squeeze(-1)).reshape_as(q)
 
 
-def _hybrid(x, q, ridge, size, kernel):
+def _hybrid(x, q, ridge, size, kernel, *, cache_coefficients=False):
     """Inject the kernel for CPU equation tests without a production CPU fallback."""
     if x.shape[1] <= _WARM:
         return _reference(x, q, ridge)
-    p, w, u, unsafe = _boundary(_tiles(x, size), _tiles(_previous(x), size), ridge)
-    tail = _BlockCore.apply(x, q, p, w, u, kernel)
-    # Replace the old any() sync with one compact mask transfer (3,968
-    # bytes at B=2,T=2048,H=8,S=8). Reuse it for planning and logging.
-    flagged = unsafe.cpu()
+    p, w, u, read_mask = _boundary(
+        _tiles(x, size), _tiles(_previous(x), size), ridge, stage_mask=True)
+    save = cache_coefficients and torch.is_grad_enabled() and (x.requires_grad or q.requires_grad)
+    tail = _BlockCore.apply(x, q, p, w, u, kernel, save)
+    flagged = read_mask()
     count = int(flagged.count_nonzero())
     record_fallback(count, flagged.numel())
     if count:
@@ -212,4 +222,4 @@ def cuda_chol_core(x, q, ridge, size):
     if not x.is_cuda:
         raise RuntimeError("ska_chol_block_size requires CUDA. Use 0 for the reference path.")
     with torch.autocast("cuda", enabled=False):
-        return _hybrid(x, q, ridge, size, _extension().apply_block)
+        return _hybrid(x, q, ridge, size, _extension().apply_block, cache_coefficients=True)
