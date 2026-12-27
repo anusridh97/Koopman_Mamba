@@ -92,19 +92,33 @@ def _shard_batches(pdbs, accum, seq, vocab, rank, world, device):
             for ids, labels in zip(x.split(pdbs), y.split(pdbs))]
 
 
-def _step(model, task, opt, batches, autocast_ctx, no_sync, chol=None):
+def _optimizer_step(model, opt):
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+    return norm
+
+
+def _step(model, task, opt, batches, autocast_ctx, no_sync, chol=None, *, annotate=False):
     step_loss = task.step_loss if chol is None else chol.capture()(task.step_loss)
     # no_sync must wrap both the forward and backward of each local microstep.
     for i, batch in enumerate(batches):
         local = no_sync and i + 1 < len(batches)
         with model.no_sync() if local else nullcontext():
-            with autocast_ctx:
-                loss = step_loss(model, batch) / len(batches)
-            loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    opt.step()
-    opt.zero_grad(set_to_none=True)
-    return norm
+            # Keep the normal timing path free of per-phase context managers.
+            if annotate:
+                with torch.cuda.nvtx.range("forward"), autocast_ctx:
+                    loss = step_loss(model, batch) / len(batches)
+                with torch.cuda.nvtx.range("backward"):
+                    loss.backward()
+            else:
+                with autocast_ctx:
+                    loss = step_loss(model, batch) / len(batches)
+                loss.backward()
+    if annotate:
+        with torch.cuda.nvtx.range("optimizer"):
+            return _optimizer_step(model, opt)
+    return _optimizer_step(model, opt)
 
 
 def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world, device):
@@ -115,7 +129,8 @@ def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world
     def run_steps(count, chol=None, annotate=False):
         for i in range(count):
             with torch.cuda.nvtx.range(f"update_{i + 1}") if annotate else nullcontext():
-                norm = _step(model, task, opt, batches, autocast_ctx, args.no_sync, chol)
+                norm = _step(model, task, opt, batches, autocast_ctx, args.no_sync, chol,
+                             annotate=annotate)
                 finite.logical_and_(torch.isfinite(norm))
 
     run_steps(args.warmup)

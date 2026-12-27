@@ -86,11 +86,13 @@ class _ProbeModel(torch.nn.Module):
 
 
 @pytest.mark.parametrize("defer,accum", [(False, 3), (True, 3), (True, 1)])
-def test_probe_uses_shard_loss_and_syncs_final_microbatch(defer, accum):
+@pytest.mark.parametrize("annotate", [False, True])
+def test_probe_uses_shard_loss_and_syncs_final_microbatch(monkeypatch, defer, accum, annotate):
+    monkeypatch.setattr(torch.cuda.nvtx, "range", nullcontext)
     model = _ProbeModel()
     batches = probe._shard_batches(2, accum, 4, 32, 0, 1, "cpu")
     opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    norm = probe._step(model, ShardTask(), opt, batches, nullcontext(), defer)
+    norm = probe._step(model, ShardTask(), opt, batches, nullcontext(), defer, annotate=annotate)
     assert norm.item() == pytest.approx(0.5)
     assert model.scale.item() == pytest.approx(0.05)
     assert model.scale.grad is None
@@ -128,16 +130,20 @@ def test_probe_reports_slowest_rank_and_resets_peak_after_warmup(monkeypatch, ca
 
     monkeypatch.setattr(probe.dist, "all_reduce", reduce_max)
     stats = probe._measure(args, SimpleNamespace(vocab_size=32), model, opt, ShardTask(),
-                           nullcontext(), 2, 1, 0, 2, "cpu")
-    assert resets == [0, 4]
+                           nullcontext(), 2, 2, 0, 2, "cpu")
+    assert resets == [0, 8]
     assert stats == (10., 2., 3., 5.)
     if capture:
-        assert timeline == [
-            ("sync", 4), ("capture", 4),
-            ("update_1", 4), ("end_update_1", 6),
-            ("update_2", 6), ("end_update_2", 8),
-            ("update_3", 8), ("end_update_3", 10),
-            ("sync", 10), ("end_capture", 10), ("metrics", 10),
-        ]
+        # Two forward/backward pairs per update, a single optimizer range,
+        # and no annotations for either warmup step or the metrics reduction.
+        expected = [("sync", 8), ("capture", 8)]
+        for update, start in enumerate((8, 12, 16), 1):
+            expected.append((f"update_{update}", start))
+            for i in (start, start + 2):
+                expected.extend([("forward", i), ("end_forward", i + 1),
+                                 ("backward", i + 1), ("end_backward", i + 2)])
+            expected.extend([("optimizer", start + 4), ("end_optimizer", start + 4),
+                             (f"end_update_{update}", start + 4)])
+        assert timeline == expected + [("sync", 20), ("end_capture", 20), ("metrics", 20)]
     else:
-        assert timeline == [("sync", 4), ("sync", 10), ("metrics", 10)]
+        assert timeline == [("sync", 8), ("sync", 20), ("metrics", 20)]

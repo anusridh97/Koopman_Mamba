@@ -2,7 +2,7 @@
 
 Use this procedure for the matched 100B experiment. Optimize **sustained aggregate training tokens/s** subject to the requested numerical contract. An estimate, CPU replay or successful compilation cannot establish GPU parity or a speedup. Benchmarking ends with a recommendation unless the task also calls for training.
 
-Start with one H200 in sections 1–2. Reserve one eight-GPU node for section 3 after the single-GPU checks. Use section 4 for regression analysis and sections 5–6 only for authorized real-data runs.
+For the next task use **one H200** and sections 1, 2, 2A and 2B only. Reuse the published controls and run the remaining sweeps, Mamba-only benchmark and launch analysis. Sections 2C–6 cover later work only.
 
 ## 1. Start in the repository root
 
@@ -62,18 +62,71 @@ build_chol 2>&1 | tee "$LAB/build.log"
 This builds `koopman_lm/kernels/csrc/chol_block.cu` once before DDP. Keep the launcher's `--no_compile --no_gradient_checkpointing`. The extension uses its own JIT. Skip the separate B200 prefix-scan build in `scripts/setup_env.sh`. For a stale build, use a fresh node-local `TORCH_EXTENSIONS_DIR`, check the compiler against `torch.version.cuda`, rebuild and rerun verification.
 
 - On failure, save the first failing seed, shape, tensor, rank and fallback counts. Repeat with the same settings. Isolate the change before continuing. Never relax the comparisons, disable repair or change the ridge, jitter, warm prefix, precision, reduction order or determinism to claim a speedup.
-- Without GPUs, run `OMP_NUM_THREADS=1 python -m pytest -q -rs code-tests/test_chol_block.py code-tests/test_chol_stats.py code-tests/test_chol_wiring.py code-tests/test_blocked_value_readout.py code-tests/test_probe_pdbs.py code-tests/test_ddp_efficiency.py`. Report GPU checks as pending.
+- Without GPUs, run `OMP_NUM_THREADS=1 python -m pytest -q -rs code-tests/test_chol_block.py code-tests/test_chol_stats.py code-tests/test_chol_wiring.py code-tests/test_blocked_value_readout.py code-tests/test_probe_pdbs.py code-tests/test_ddp_efficiency.py code-tests/test_chol_sweep.py code-tests/test_bench_one_h200.py code-tests/test_h200_launches.py`. Report GPU checks as pending.
 
-### 2A. One H200 only • verify the pinned comparison
+### 2A. Next run on one H200 only
 
-Use plain Python. The `check_chol_h200.sh` wrapper requires eight visible GPUs in every mode. Leave `torchrun`, `--no-sync` and `--gradient-as-bucket-view` for section 3.
+**Use `--remaining` on this branch.** Read the [benchmark report](docs/benchmarks/h200-1p5b/README.md), [environment](docs/benchmarks/h200-1p5b/environment.txt), [parity results](docs/benchmarks/h200-1p5b/numerical-parity.md) and [profiling results](docs/benchmarks/h200-1p5b/nsight-analysis.md) from `73f99ac` first. Reuse these results. Skip all 18 old B=2 timings, the 14 completed single-GPU bitwise checks, the 95-test GPU run, the pinned/current B2/S8 captures and the completed DDP checks. Eight-GPU timing is still pending. Do not launch DDP, a real-data pilot or training for this task.
+
+After sections 1 and 2, run the following block once from the repo root. Keep the same environment and idle node for all trials. Use a fresh LAB and the scheduler's existing device mask. No shard is required.
 
 ```bash
 [[ $GPU_COUNT == 1 ]]
+if command -v nsys >/dev/null; then
+    nsys --version | tee "$LAB/nsys-version.txt"
+else
+    echo "Nsight Systems missing. Collect timings, then load it and resume."
+fi
+python -u scripts/bench_one_h200.py "$LAB/one" --remaining 2>&1 | tee "$LAB/one-run.log"
+```
+
+The remaining workload uses T=2048, BF16 training, FP32 SKA, seed 42 and 32 synthetic sequences per update (65,536 tokens). Each unprofiled trial uses a fresh process, five warmups and twenty timed updates. The per-rank workload equals 256/8. Keep the production settings unchanged.
+
+| Run | Microbatch B | Accumulation | Readout R | Cholesky S |
+|---|---|---|---|---|
+| Mamba-2 + SwiGLU, SKA disabled, three trials | 2 | 16 | 0 | 0 |
+| Current fused | 2 | 16 | 64 | 4, 16 |
+| Current fused | 4 | 8 | 64 | 4, 8, 16 |
+| Current fused | 8 | 4 | 64 | 4, 8, 16 |
+
+- First check the **32 remaining cases** with `check_chol_bitwise.py --remaining`. At B=4 and 8 test FP32 seeds 17/43/72 and mixed fallback for every S. Check BF16 SKABlock outputs, gradients and routing for all eight new B/S pairs against the pinned fused kernels at the same shape. Changing shapes can change rounding.
+- Measure all eight cells, including **all three B=8 cells**. Only an explicit CUDA OOM on an alternative timing row counts as an attempted rejection. The probe can return success after OOM. Record it and keep going in new processes. The runner repeats the fastest viable alternative twice more. Never select a one-off result.
+- Check the printed Mamba control has 43 layers, d_model=1440, SwiGLU and `ska_layers=0`. The control removes the ten parallel SKA branches, keeping the backbone and vocabulary. Record the actual parameter counts. This measures Mamba-2 backbone throughput. It has fewer parameters than the SKA model and cannot establish Mamba-3 throughput.
+- Capture **new** two-update traces for the Mamba-only control and feasible B=4/8 at S=8. If neither fits, the runner selects another viable SKA cell and the comparison must disclose its S. If none fit, report the absence of an alternative SKA trace. Never rank profiled timings.
+
+The run stops on failed parity, bad counter denominators, absent evidence or unexpected errors. Inspect `*.partial` and the run log. For a recoverable interruption on the same commit, GPU allocation and software stack, use `python -u scripts/bench_one_h200.py "$LAB/one" --remaining --resume`. It revalidates completed logs. Missing Nsight blocks completion but preserves unprofiled timing results.
+
+### 2B. Audit and investigate launch overhead
+
+```bash
+python scripts/bench_one_h200.py "$LAB/one" --remaining --check
+cat "$LAB/one/summary.txt" "$LAB/one/timings.csv" "$LAB/one/launches.log"
+for log in "$LAB"/one/trace-*-{cuda_gpu_kern_sum,cuda_api_sum,nvtx_gpu_proj_sum}.log; do
+    echo "$log"
+    head -40 "$log"
+done
+```
+
+The existing B=2/S=8 trace recorded 499,046 kernels across 131,072 tokens (3.807 launches/token), 8,603 ms of summed kernel durations and 4,106 ms of gaps. The custom Cholesky kernel was 0.81% of summed kernel time. This excludes separate boundary construction, solves and whitening. Reuse the original SQLite export if the earlier operator retained it. For example, set `OLD_SQLITE` to the current fused two-update capture and run `python scripts/analyze_h200_launches.py "$OLD_SQLITE"`. Only the summary is checked into Git.
+
+1. Compare launches per token, median and p95 kernel duration, launch API counts and duration, GPU busy fraction and gaps per update across the S=8 microbatches. The analyzer merges all device streams including copies and memsets. For gaps ending with a uniquely correlated kernel, check how much time elapsed before its host launch API began. Report correlation coverage. A long gap alone cannot establish CPU starvation.
+2. Use NVTX GPU projections to separate forward, backward and optimizer time. Inspect the top short, frequently launched kernels, GEMMs, factorization, triangular solves, and CUDA event waits. Review the timeline for the largest exposed gaps. Separate host and device time, overlapping ranges and unclassified work. Do not add API durations to GPU durations.
+3. On the no-fallback path the mask read and warm-prefix jitter check each wait for a CUDA event per SKA call. Expect 320 such waits/update at B=2, 160 at B=4 and 80 at B=8 before other waits. Check whether waits expose idle time. Keep both safeguards. Whole-step CUDA Graph capture would have to handle those host decisions and variable repair indices. If late launches dominate, investigate fixed-shape Mamba/MLP regions separately in a future experiment. If the GPU stays busy, prioritize dominant device kernels instead.
+4. Check the hypothesis against **unprofiled** seconds/update. Larger B also changes matrix shapes and efficiency. A launch-count reduction alone cannot prove a speedup. Attribute gains conservatively and flag differences in environment or capture overhead.
+
+Write `$LAB/decision.txt` and return the LAB path, commit, environment, every cell including OOMs, repetitions, median seconds/update and TPS, warmup/allocated/reserved GiB, fallback counts and rates, launch findings, log paths and recommendation. Include Mamba-only TPS and compare with the historical B=2/S=8 **20-step** median (13,069 TPS, 5.0146 s/update). Label the comparison cross-run. Keep the 50-step result (13,145 TPS) separate. Maintain B=2/R=64/S=8 for strict continuity. Mark faster shapes as candidates pending same-session confirmation and DDP testing. **Stop here for this one-GPU task.**
+
+### 2C. Full revalidation and optional regression checks
+
+Use this only for a changed model or kernel, incompatible reference, or explicitly requested reruns. For a fresh full screen use a new LAB, run `python -u scripts/bench_one_h200.py "$LAB/one"` and audit with `python scripts/bench_one_h200.py "$LAB/one" --check`. This includes the original controls, 46 bitwise cases, dense tolerance tests, all nine cells, the Mamba control and both pinned/current B2/S8 traces. Never use a supplemental result as a fresh control pair. For close full-screen results, use `STEPS=50 pair_one longer "$V1" "$CURRENT" 2 8` after defining these helpers. Compare at the same B/S, use unique labels, require a lower median outside timing noise and wins in at least two of three pairs. Retain the incumbent on a tie.
+
+```bash
+CURRENT=$PWD
+V1="$LAB/one/reference"
 verify_one() {
     local out=$1
     mkdir -p "$out"
-    python scripts/check_chol_bitwise.py 2>&1 | tee "$out/bitwise.log"
+    python scripts/check_chol_bitwise.py --sweep 2>&1 | tee "$out/bitwise.log"
     python -m pytest -q -s -rs code-tests/test_chol_block.py code-tests/test_chol_stats.py \
         code-tests/test_chol_wiring.py code-tests/test_blocked_value_readout.py \
         2>&1 | tee "$out/parity.log"
@@ -82,29 +135,6 @@ verify_one() {
         return 1
     fi
 }
-verify_one "$LAB/verify"
-```
-
-Check the jitter retry, FP32 seeds 17/43/72 at S=4/8/16, mixed fallback at T=139 and BF16 SKABlock at B=2/T=2048/S=8. Require bitwise agreement of the tested outputs, gradients and fallback counts with the pinned fused kernels. Dense comparisons use tolerances. This does not establish bitwise equality of full training trajectories.
-
-### 2B. Time one rank's workload
-
-Use 32 sequences per synthetic update (256/8), T=2048, giving 65,536 tokens and 16 microsteps at B=2 or 8 at B=4. This matches the per-rank work without communication. Keep the production recipe unchanged. Build the same three-file reference used by `compare` with the current driver.
-
-```bash
-CURRENT=$PWD
-V1="$LAB/reference"
-python - "$V1" <<'PY'
-from pathlib import Path
-import shutil, sys
-from scripts.check_chol_bitwise import copy_baseline
-base = Path(sys.argv[1])
-shutil.copytree("koopman_lm", base / "koopman_lm", ignore=shutil.ignore_patterns("__pycache__"))
-copy_baseline(base / "koopman_lm/kernels")
-(base / "scripts").mkdir()
-shutil.copyfile("scripts/probe_pdbs.py", base / "scripts/probe_pdbs.py")
-PY
-(cd "$V1" && build_chol) 2>&1 | tee "$LAB/reference-build.log"
 WARMUP=5 STEPS=20
 single_probe() {
     local label=$1 root=$2 b=$3 r=$4 s=$5
@@ -125,13 +155,6 @@ single_probe() {
                     END {exit n!=1}' "$log" || return 1
     if (( s > 0 )); then grep -F '[ska-chol] timed' "$log"; fi
 }
-single_probe original "$CURRENT" 2 0 0
-single_probe readout "$CURRENT" 2 64 0
-```
-
-Run commands in a persistent Bash session. A single-GPU OOM can print `OOM` and exit zero, so the row check stops the block. Inspect the log. For a confirmed OOM record the rejected shape and continue in a fresh process with the next feasible case. If the shell exited, restore its variables and function definitions using the same LAB and cache paths. Keep missing rows, nonfinite values, missing fused counters and runtime errors out of the ranking. Diagnose unexpected failures before proceeding.
-
-```bash
 pair_one() {
     local tag=$1 left=$2 right=$3 b=$4 s=$5 i
     for i in 1 2 3; do
@@ -158,34 +181,9 @@ print("s/update", pairs, "wins", sum(y < x for x, y in pairs))
 print(f"Median TPS {65536/old:,.0f} -> {65536/new:,.0f}, speedup {old/new:.4f}x")
 PY
 }
-pair_one b2-s8 "$V1" "$CURRENT" 2 8
 ```
 
-Require lower median seconds/update, at least two paired wins and a gain larger than run-to-run noise. If close, repeat with `STEPS=50 pair_one longer "$V1" "$CURRENT" 2 8`. Retain the incumbent on a tie. Record allocated, reserved and warmup peak GiB and both fallback rates. Investigate any counter difference for identical inputs. Repeat dense and readout controls three times with unique labels before attributing gains to them.
-
-### 2C. Optimize and decide whether to scale
-
-For strict continuity keep B=2/R=64/S=8. For a fresh-run shape search, use the shape check in section 3 on one GPU first for each new B/S. Then run these lines individually, skipping larger B if memory is tight. Compare each candidate to its same-shape pinned control with `pair_one`, for example `pair_one b4-s8 "$V1" "$CURRENT" 4 8`.
-
-```bash
-single_probe screen-b2-s4 "$CURRENT" 2 64 4
-single_probe screen-b2-s16 "$CURRENT" 2 64 16
-single_probe screen-b4-s8 "$CURRENT" 4 64 8
-single_probe screen-b4-s4 "$CURRENT" 4 64 4
-single_probe screen-b4-s16 "$CURRENT" 4 64 16
-```
-
-For a regression or unclear bottleneck, capture both sides at the same shape after timing. Exclude these runs from TPS. Compare CPU waits, kernel durations, copies, launch gaps and repair activity in the timelines. Use section 4's four isolation experiments in descending order of measured cost.
-
-```bash
-STEPS=2 single_probe trace-v1 "$V1" 2 64 8 trace
-STEPS=2 single_probe trace-current "$CURRENT" 2 64 8 trace
-for side in v1 current; do
-    nsys stats --report cuda_gpu_kern_sum --report cuda_api_sum "$LAB/trace-$side.nsys-rep"
-done
-```
-
-For each authorized one-change experiment, prepare the detached worktree described in section 4, then run this block with a unique name matching that worktree. Keep the current driver and config fixed.
+If profiling identifies a regression, prioritize the four isolation experiments in section 4 by measured cost. For each authorized one-change experiment, prepare the detached worktree described in section 4, then run this block with a unique name matching that worktree. Keep the current driver and config fixed.
 
 ```bash
 name=packing
@@ -200,7 +198,7 @@ name=packing
 )
 ```
 
-Rerun sections 1–2 on the clean final commit after any code change. Save the recommendation, exact B/R/S, paired medians, memory headroom, fallback counts, rejected cases and reasons in `$LAB/decision.txt`. Include paths to the verification and timing logs. Keep the pinned control and the strongest verified candidate. If nothing improves, report that finding and retain the incumbent. Do not scale unresolved correctness failures or extrapolate eight-GPU TPS. For a single-GPU task stop here and report the absolute LAB path.
+Rerun the full screen on the clean final commit after a kernel or model change. Save the recommendation, exact B/R/S, paired medians, memory headroom, fallback counts, rejected cases and reasons in `$LAB/decision.txt`. Include paths to the verification and timing logs. Keep the pinned control and the strongest verified candidate. If nothing improves, report that finding and retain the incumbent. Do not scale unresolved correctness failures or extrapolate eight-GPU TPS. For a single-GPU task stop here and report the absolute LAB path.
 
 ## 3. Validate on one node with eight H200s
 
@@ -208,7 +206,9 @@ Only when distributed testing is requested, start a fresh allocation and shell. 
 
 ```bash
 [[ $GPU_COUNT == 8 && -s "$ONE_LAB/decision.txt" ]]
-[[ -s "$ONE_LAB/verify/bitwise.log" && -s "$ONE_LAB/verify/parity.log" && -s "$ONE_LAB/b2-s8-summary.txt" ]]
+audit=()
+if [[ $(cat "$ONE_LAB/one/scope") == remaining ]]; then audit=(--remaining); fi
+python scripts/bench_one_h200.py "$ONE_LAB/one" --check "${audit[@]}"
 cmp "$ONE_LAB/candidate.sha" "$LAB/candidate.sha"
 cat "$ONE_LAB/decision.txt"
 OUT_DIR="$LAB/verify" bash scripts/check_chol_h200.sh verify
@@ -254,8 +254,6 @@ PY
 
 ### Screen candidates one at a time
 
-For the single-GPU shape check in 2C, skip to the block beginning with `# Example finalist`. Run that block only, then return to 2C.
-
 Run each probe in its own eight-rank process group. Use unique labels. The larger microbatch can fit the fused path even when the dense control runs out of memory.
 
 ```bash
@@ -272,20 +270,21 @@ ddp=(--no-sync --gradient-as-bucket-view)
 probe b2-s8-nosync 2 64 8 --no-sync
 probe b2-s8-views 2 64 8 --gradient-as-bucket-view
 probe b2-s8-neither 2 64 8
-# For fresh runs, execute only the lines matching the shortlist from 2C.
+# For fresh runs, execute only the lines matching the shortlist from 2B.
 probe b2-s4 2 64 4 "${ddp[@]}"
 probe b2-s16 2 64 16 "${ddp[@]}"
 probe b4-s8 4 64 8 "${ddp[@]}"
+probe b8-s8 8 64 8 "${ddp[@]}"
 ```
 
-For a fresh run, retest shortlisted B=4 variants with e.g. `probe b4-s16 4 64 16 "${ddp[@]}"`. Retest the finalists at least three times and compare with the same B and DDP options when attributing gains. On OOM, let torchrun terminate its workers and retry the smaller batch in a new process group. Never change the effective batch to fit.
+For a fresh run, retest shortlisted B=4 or B=8 variants with e.g. `probe b4-s16 4 64 16 "${ddp[@]}"`. Retest the finalists at least three times and compare with the same B and DDP options when attributing gains. On OOM, let torchrun terminate its workers and retry the smaller batch in a new process group. Never change the effective batch to fit.
 
-**Numerical scope matters.** Changing B, S, R or DDP reduction timing can change rounding. For strict continuity with the previous fused run, keep B=2, S=8, R=64 and both DDP options. Other settings are fresh-run experiments. The standard BF16 and DDP checks stay at B=2/S=8 even when the probe variables change. For a different fused finalist at R=64, run the additional checks below. They compare old and new at the **same** settings. They do not prove equality across shapes.
+**Numerical scope matters.** Changing B, S, R or DDP reduction timing can change rounding. For strict continuity with the previous fused run, keep B=2, S=8, R=64 and both DDP options. Other settings are fresh-run experiments. Together, the prior run and supplemental checks cover all nine shapes. The standard DDP check stays at B=2/S=8. For a different fused finalist at R=64, run the additional checks below. They compare old and new at the **same** settings. They do not prove equality across shapes.
 
 ```bash
 # Example finalist. NS enables no_sync and BV enables bucket views.
 B=4 S=8 NS=1 BV=1
-[[ $B =~ ^(2|4)$ && $S =~ ^(4|8|16)$ && $NS =~ ^[01]$ && $BV =~ ^[01]$ ]]
+[[ $B =~ ^(2|4|8)$ && $S =~ ^(4|8|16)$ && $NS =~ ^[01]$ && $BV =~ ^[01]$ ]]
 shape=$(mktemp -d "$LAB/shape.XXXXXXXX")
 git worktree add --detach "$shape" HEAD
 (
@@ -293,17 +292,13 @@ git worktree add --detach "$shape" HEAD
     export PYTHONPATH="$PWD"
     sed -i -e "s/torch.randn(2, /torch.randn($B, /g" \
            -e "s/ska_chol_block_size=8/ska_chol_block_size=$S/g" \
-           -e "s/B2 T/B$B T/g" -e "s/T2048 S8/T2048 S$S/g" \
-           scripts/check_chol_bitwise.py scripts/check_chol_ddp.py
+           scripts/check_chol_ddp.py
     sed -i -e "s/model.no_sync() if i == 0/model.no_sync() if $NS and i == 0/" \
            -e "s/gradient_as_bucket_view=True) for m/gradient_as_bucket_view=bool($BV)) for m/" \
            scripts/check_chol_ddp.py
-    git --no-pager diff -- scripts/check_chol_bitwise.py scripts/check_chol_ddp.py
-    python scripts/check_chol_bitwise.py 2>&1 | tee "$shape/shape.log"
-    if (( GPU_COUNT == 8 )); then
-        python -m torch.distributed.run --standalone --nproc_per_node=8 \
-            scripts/check_chol_ddp.py --bitwise 2>&1 | tee "$shape/shape-ddp.log"
-    fi
+    git --no-pager diff -- scripts/check_chol_ddp.py
+    python -m torch.distributed.run --standalone --nproc_per_node=8 \
+        scripts/check_chol_ddp.py --bitwise 2>&1 | tee "$shape/shape-ddp.log"
 )
 ```
 
@@ -311,7 +306,7 @@ Check the diff and printed shapes. Only the test inputs, block size, DDP setting
 
 ## 4. If gains disappear
 
-On one GPU use the trace and ablation commands in 2C. The wrapper and previous-version launch below are eight-GPU only. Profile the relevant B/S after unprofiled timing. The wrapper always enables R=64 and both DDP options. With Nsight Systems on PATH, this records two updates after warmup and creates one report per rank.
+On one GPU use the required traces from 2A and the ablation commands in 2C. The wrapper and previous-version launch below are eight-GPU only. Profile the relevant B/S after unprofiled timing. The wrapper always enables R=64 and both DDP options. With Nsight Systems on PATH, this records two updates after warmup and creates one report per rank.
 
 ```bash
 OUT_DIR="$LAB/trace" PDBS=2 CHOL_BLOCK=8 STEPS=2 bash scripts/check_chol_h200.sh profile
@@ -402,7 +397,7 @@ PY
 python -m experimentation.run "$JOB/run.yaml" --launcher local --run_root "$JOB/dry" --dry_run
 ```
 
-Check `plan.txt` and the materialized model config for eight ranks, the actual B/R/S and DDP choices, accumulation 16 for B=2 or 8 for B=4, BF16 training, FP32 SKA, rank 32, K=1, ridge 0.008 and seed 42. Dry runs write files, so keep their root separate. The local launcher starts torchrun itself. Invoke it once from the allocated node.
+Check `plan.txt` and the materialized model config for eight ranks, the actual B/R/S and DDP choices, accumulation 16 for B=2, 8 for B=4 or 4 for B=8, BF16 training, FP32 SKA, rank 32, K=1, ridge 0.008 and seed 42. Dry runs write files, so keep their root separate. The local launcher starts torchrun itself. Invoke it once from the allocated node.
 
 ## 6. Run only the requested training phase
 
