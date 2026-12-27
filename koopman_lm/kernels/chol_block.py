@@ -8,7 +8,7 @@ With P=L^-1, U=PZ, V=PD, W=PMP^T and CC^T=I+UU^T, the kernel evaluates
     a = P^T J P q,   b = P^T J (W+UV^T) J P q,   J = C^-T C^-1.
 
 These are G_t^-1 q and G_t^-1 M_t G_t^-1 q. The adjoint swaps M_t
-and M_t^T. The CUDA path never saves a per-token 32 x 32 matrix.
+and M_t^T. Only the warm prefix and flagged queries need dense factors.
 """
 from functools import lru_cache
 from pathlib import Path
@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from .chol_stats import record_fallback
 from .lin_alg import exclusive_cumsum
 
 
@@ -137,22 +138,69 @@ def _reference(x, q, ridge):
     return ska_core_inv_chol(g, m, None, query, prefix_inverse_factors(g), 1).reshape_as(q)
 
 
+def _repair(x, q, tail, ridge, size, flagged):
+    """Replay writes once per affected (sample, head), solve only selected queries.
+
+    Reusing the boundary's rounded tile sums here is unsafe for nearly
+    singular Grams. Match exact_stats' time-ordered cumsum, including the
+    cross-tile lag. Earlier keys must receive gradients even in clean tiles.
+    """
+    from .inverse_cholesky import prefix_inverse_factors, ska_core_inv_chol
+
+    batch, length, heads, rank = x.shape
+    # Build the small ragged index plan on hits only. The boundary order
+    # is (sample, block, head). Padding never gets a query or a solve.
+    flagged = flagged.view(batch, -1, heads).transpose(1, 2)
+    selected = flagged.repeat_interleave(size, dim=-1)[..., :length - _WARM]
+    selected = F.pad(selected, (_WARM, 0), value=True)
+
+    # Group the warm queries with each head's selected queries. This keeps
+    # one reverse cumsum for their overlapping histories in backward, and
+    # one batched factorization (including the usual jitter check). Stop
+    # each history at its last requested query. Clean heads stop at 64.
+    grams, lags, rows = [], [], []
+    ends = (selected * torch.arange(1, length + 1, device="cpu")).amax(dim=-1)
+    for end in ends.unique().tolist():
+        b, h = (ends == end).nonzero(as_tuple=True)
+        pair, time = selected[b, h].nonzero(as_tuple=True)
+        rows.append((b[pair] * length + time) * heads + h[pair])
+        slots = (pair * end + time).to(x.device, non_blocking=True)
+        b, h = torch.stack((b, h)).to(x.device, non_blocking=True).unbind()
+        keys = x[b, :end, h]
+
+        def gather_prefix(right):
+            writes = keys.unsqueeze(-1) * right.unsqueeze(-2)
+            return exclusive_cumsum(writes, 1).flatten(0, 1).index_select(0, slots)
+
+        grams.append(gather_prefix(keys))
+        lags.append(gather_prefix(F.pad(keys[:, :-1], (0, 0, 1, 0))))
+
+    idx = torch.cat(rows).to(x.device, non_blocking=True)
+    eye = torch.eye(rank, device=x.device, dtype=x.dtype)
+    g = torch.cat(grams) + ridge * eye
+    g = (g + g.mT) * 0.5 + 1e-4 * eye
+    query = q.reshape(-1, rank).index_select(0, idx).unsqueeze(-1)
+    y = ska_core_inv_chol(g, torch.cat(lags), None, query, prefix_inverse_factors(g), 1)
+    # Every warm row is overwritten. index_copy also suppresses gradients
+    # through the replaced compact reads, never through their earlier keys.
+    out = F.pad(tail, (0, 0, 0, 0, _WARM, 0))
+    return out.reshape(-1, rank).index_copy(0, idx, y.squeeze(-1)).reshape_as(q)
+
+
 def _hybrid(x, q, ridge, size, kernel):
     """Inject the kernel for CPU equation tests without a production CPU fallback."""
     if x.shape[1] <= _WARM:
         return _reference(x, q, ridge)
     p, w, u, unsafe = _boundary(_tiles(x, size), _tiles(_previous(x), size), ridge)
     tail = _BlockCore.apply(x, q, p, w, u, kernel)
-    # One safety check per layer. Keep the normal path free of a dense tail.
-    # A rare unsafe boundary recomputes the reference, but the selection is
-    # per tile and head so a future bad block cannot change an earlier read.
-    if bool(unsafe.any()):
-        ref = _reference(x, q, ridge)
-        mask = unsafe.view(x.shape[0], -1, x.shape[2], 1).repeat_interleave(size, dim=1)
-        tail = torch.where(mask[:, :tail.shape[1]], ref[:, _WARM:], tail)
-        head = ref[:, :_WARM]
-    else:
-        head = _reference(x[:, :_WARM], q[:, :_WARM], ridge)
+    # Replace the old any() sync with one compact mask transfer (3,968
+    # bytes at B=2,T=2048,H=8,S=8). Reuse it for planning and logging.
+    flagged = unsafe.cpu()
+    count = int(flagged.count_nonzero())
+    record_fallback(count, flagged.numel())
+    if count:
+        return _repair(x, q, tail, ridge, size, flagged)
+    head = _reference(x[:, :_WARM], q[:, :_WARM], ridge)
     return torch.cat((head, tail), dim=1)
 
 

@@ -34,6 +34,7 @@ from typing import Any, Optional
 import torch
 
 from experimentation.training.task import IterContext
+from koopman_lm.kernels.chol_stats import CholStats
 
 __all__ = ["LoopResult", "run_training_loop"]
 
@@ -125,6 +126,13 @@ def run_training_loop(
     _win = log_window or {}
     running_loss = torch.tensor(float(_win.get("running_loss", 0.0)), device=device)
     loss_count = int(_win.get("loss_count", 0))
+    # Start a fresh telemetry window on resume. Restrict counting to the
+    # training forward so checkpoint replay and diagnostics never double count.
+    chol = None
+    step_loss = task.step_loss
+    if getattr(getattr(raw_model, "cfg", None), "ska_chol_block_size", 0):
+        chol = CholStats()
+        step_loss = chol.capture()(step_loss)
 
     def checkpoint_window():
         # Reading a CUDA scalar synchronizes the host. Only the writer needs
@@ -207,7 +215,7 @@ def run_training_loop(
                 with autocast_ctx:
                     if applier is not None:
                         sched_values = applier.apply(step)
-                    raw_loss = task.step_loss(model, task_batch)
+                    raw_loss = step_loss(model, task_batch)
                     scaled_loss = raw_loss / args.gradient_accumulation_steps
                 # Backward stays outside autocast, including on the fp16 path.
                 (scaler.scale(scaled_loss) if scaler is not None else scaled_loss).backward()
@@ -235,6 +243,17 @@ def run_training_loop(
                     optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True); step += 1
+                # All ranks enter the same collective, even with zero fallbacks.
+                # Keep the loss log cadence unchanged on a final partial window.
+                chol_metrics = {}
+                if chol is not None and (step % args.logging_steps == 0 or step == args.max_steps):
+                    window = chol.flush(device, is_ddp)
+                    if is_main:
+                        print(f"  [ska-chol] step {step} {window.summary()}", flush=True)
+                        chol_metrics = window.metrics()
+                        if args.wandb_project and step % args.logging_steps != 0:
+                            import wandb
+                            wandb.log(chol_metrics, step=step)
                 if is_main and step % args.logging_steps == 0:
                     window_avg = running_loss.item() / max(loss_count, 1)
                     avg, task_tail = task.progress_fields(
@@ -278,6 +297,7 @@ def run_training_loop(
                         import wandb
                         wandb.log({"loss": avg, "ppl": ppl, "lr": lr,
                                    "tokens_per_sec": tps,
+                                   **chol_metrics,
                                    **{f"sched/{k}": v
                                       for k, v in logged.items()}}, step=step)
                     running_loss = torch.tensor(0.0, device=device); loss_count = 0

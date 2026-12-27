@@ -182,3 +182,111 @@ def test_cuda_matched_fp32_head(seed):
     errors = [float((a - b).norm() / a.norm()) for a, b in zip(expected, actual)]
     print(f"FP32 T=2048 seed={seed} relative L2 [Y, dx, dq, dvbar] = {errors}")
     assert all(e < 3e-4 for e in errors)
+
+
+def _old_fallback(x, q, size, kernel):
+    """Full broadcast reference used by the original guarded path on any hit."""
+    p, w, u, mask = block._boundary(
+        block._tiles(x, size), block._tiles(block._previous(x), size), .008)
+    assert mask.any()
+    tail = block._BlockCore.apply(x, q, p, w, u, kernel)
+    ref = block._reference(x, q, .008)
+    mask = mask.view(x.shape[0], -1, x.shape[2], 1).repeat_interleave(size, 1)
+    return torch.cat((ref[:, :64], torch.where(
+        mask[:, :tail.shape[1]], ref[:, 64:], tail)), dim=1)
+
+
+@pytest.mark.parametrize("size", [4, 8, 16])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_selective_repair_matches_previous_forward_and_backward(size, device, monkeypatch):
+    """Mixed samples, scattered time blocks, variable cutoffs and a partial tail."""
+    from koopman_lm.kernels import inverse_cholesky as inv
+    from koopman_lm.kernels.chol_stats import CholStats
+
+    length = 64 + 4 * size + 3
+    inputs, dy = _inputs(length, torch.float32, batch=2, heads=3)
+    inputs = [a.to(device) for a in inputs]
+    dy = dy.to(device)
+    kernel = block._extension().apply_block if device == "cuda" else _compact
+    original = block._boundary
+
+    def forced(keys, prev, ridge):
+        p, w, u, mask = original(keys, prev, ridge)
+        assert not mask.any()
+        forced = torch.zeros((2, 5, 3), dtype=torch.bool, device=device)
+        forced[0, 0, 1] = forced[0, 3, 1] = True
+        forced[1, 1, 2] = forced[1, 4, 0] = True
+        mask = forced.flatten()
+        return (*(t.masked_fill(mask[:, None, None], 0.) for t in (p, w, u)), mask)
+
+    monkeypatch.setattr(block, "_boundary", forced)
+    factors = []
+    factor = inv.prefix_inverse_factors
+
+    def counted(g):
+        factors.append(g.shape[0])
+        return factor(g)
+
+    monkeypatch.setattr(inv, "prefix_inverse_factors", counted)
+
+    def run(old):
+        x, q, v = [a.detach().requires_grad_() for a in inputs]
+        xk = _old_fallback(x, q, size, kernel) if old else block._hybrid(x, q, .008, size, kernel)
+        y = blocked_value_readout(x, xk, v, 64)
+        return (y.detach(), *torch.autograd.grad(y, (x, q, v), dy))
+
+    before = run(True)
+    stats = CholStats()
+    with stats.capture():
+        after = run(False)
+    assert stats == CholStats(4, 30, 1, 1)
+    assert factors == [6 * length, 6 * 64 + 3 * size + 3]
+    for a, b in zip(before, after):
+        for sample in range(2):
+            for head in range(3):
+                expected, actual = a[sample, :, head], b[sample, :, head]
+                assert (actual - expected).norm() <= 2e-4 * expected.norm() + 1e-7
+
+
+def test_repair_only_solves_the_real_flagged_queries_at_matched_shape(monkeypatch):
+    """Five late tiles out of 3,968 need 40 extra factorizations."""
+    from koopman_lm.kernels import inverse_cholesky as inv
+    from koopman_lm.kernels.chol_stats import CholStats
+
+    (x, q, _), _ = _inputs(2048, torch.float32, batch=2, heads=8, width=1)
+    mask = torch.zeros(2, 248, 8, dtype=torch.bool)
+    mask[0, :5, 0] = True
+    # Isolate the routing cost. No padded or clean query may be factored.
+    monkeypatch.setattr(block, "_boundary", lambda *args: (
+        None, None, torch.empty(0, 8, 32), mask.flatten()))
+    sizes = []
+    factor = inv.prefix_inverse_factors
+
+    def counted(g):
+        sizes.append(g.shape[0])
+        return factor(g)
+
+    monkeypatch.setattr(inv, "prefix_inverse_factors", counted)
+    stats = CholStats()
+    with stats.capture():
+        y = block._hybrid(x, q, .008, 8, lambda p, w, u, rhs, t: (rhs, rhs))
+    assert stats == CholStats(5, 3968, 1, 1)
+    assert sizes == [1024 + 40]
+    assert torch.equal(y[1, 64:], q[1, 64:])
+    assert torch.equal(y[0, 64:, 1:], q[0, 64:, 1:])
+    assert torch.equal(y[0, 104:, 0], q[0, 104:, 0])
+    expected = block._reference(x[:1, :104, :1], q[:1, :104, :1], .008)
+    torch.testing.assert_close(y[:1, :104, :1], expected, atol=2e-5, rtol=2e-5)
+
+
+def test_no_fallback_count_or_repair_for_short_prefixes(monkeypatch):
+    from koopman_lm.kernels.chol_stats import CholStats
+
+    (x, q, _), _ = _inputs(128)
+    monkeypatch.setattr(block, "_repair", lambda *args: pytest.fail("unexpected repair"))
+    stats = CholStats()
+    with stats.capture():
+        block._hybrid(x[:, :64], q[:, :64], .008, 8, _compact)
+        assert stats == CholStats()
+        block._hybrid(x, q, .008, 8, _compact)
+    assert stats == CholStats(0, 8, 0, 1)

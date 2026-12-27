@@ -32,6 +32,7 @@ from experimentation.run.train_argv import ddp_grad_accum
 from experimentation.training.amp import amp_for
 from experimentation.training.optim import param_groups
 from experimentation.training.task import ShardTask
+from koopman_lm.kernels.chol_stats import CholStats
 
 
 def _parse_args(argv, world):
@@ -87,13 +88,14 @@ def _shard_batches(pdbs, accum, seq, vocab, rank, world, device):
             for ids, labels in zip(x.split(pdbs), y.split(pdbs))]
 
 
-def _step(model, task, opt, batches, autocast_ctx, no_sync):
+def _step(model, task, opt, batches, autocast_ctx, no_sync, chol=None):
+    step_loss = task.step_loss if chol is None else chol.capture()(task.step_loss)
     # no_sync must wrap both the forward and backward of each local microstep.
     for i, batch in enumerate(batches):
         local = no_sync and i + 1 < len(batches)
         with model.no_sync() if local else nullcontext():
             with autocast_ctx:
-                loss = task.step_loss(model, batch) / len(batches)
+                loss = step_loss(model, batch) / len(batches)
             loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     opt.step()
@@ -105,9 +107,9 @@ def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world
     batches = _shard_batches(pdbs, accum, args.seq, cfg.vocab_size, rank, world, device)
     finite = torch.ones((), dtype=torch.bool, device=device)
     torch.cuda.reset_peak_memory_stats(device)
-    def run_steps(count):
+    def run_steps(count, chol=None):
         for _ in range(count):
-            norm = _step(model, task, opt, batches, autocast_ctx, args.no_sync)
+            norm = _step(model, task, opt, batches, autocast_ctx, args.no_sync, chol)
             finite.logical_and_(torch.isfinite(norm))
 
     run_steps(args.warmup)
@@ -115,9 +117,10 @@ def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world
     warm_peak = torch.cuda.max_memory_allocated(device)
     if world > 1:
         dist.barrier()
+    chol = CholStats() if getattr(cfg, "ska_chol_block_size", 0) else None
     torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
-    run_steps(args.steps)
+    run_steps(args.steps, chol)
     torch.cuda.synchronize(device)
     duration = time.perf_counter() - start
     peak = torch.cuda.max_memory_allocated(device)
@@ -131,6 +134,10 @@ def _measure(args, cfg, model, opt, task, autocast_ctx, pdbs, accum, rank, world
     duration, peak, reserved, warm_peak, failed = metrics.tolist()
     if failed:
         raise FloatingPointError("nonfinite gradient norm on at least one rank")
+    if chol is not None:
+        window = chol.flush(device, world > 1)
+        if rank == 0:
+            print(f"[ska-chol] timed pdbs={pdbs} {window.summary()}", flush=True)
     return duration / args.steps, peak / 2**30, reserved / 2**30, warm_peak / 2**30
 
 

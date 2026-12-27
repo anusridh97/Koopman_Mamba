@@ -124,7 +124,36 @@ PyTorch computes boundary factors, the reverse prefix contractions and the
 value readout. The first 64 positions retain dense per-token factorization.
 Two conservative heuristics flag a later tile if tr(G^-1) exceeds 32 or
 tr(G) tr(G^-1) exceeds 32^3. Failed factorizations are also flagged. The
-guard checks only prior keys. It incurs a host scalar check. If any tile
-is unsafe, the layer also computes the dense reference for selection,
-which can reduce speed and increase peak memory. These thresholds are
-empirical. Review measured performance before using the training config.
+guard checks only prior keys. Its thresholds are empirical. Review measured
+performance before using the training config.
+
+### Fallback work and counters
+
+The layer copies one boolean per candidate block to the host, reusing that
+mask for routing and counters. On a hit, the dense solve covers the 64 warm
+tokens per head and only the real query positions in flagged blocks. The
+repair scans earlier key writes in token order up to each affected head's
+last requested position. This preserves the lag across block boundaries
+and gradients to earlier keys. An isolated late hit can still require a
+long history scan. Clean heads stop after the warm prefix.
+
+At B=2, T=2048, H=8 and block size 8, there are 3,968 eligible head-blocks.
+Five full flagged blocks add 40 queries to the 1,024 warm solves. Before
+selective repair, even one hit triggered 32,768 dense per-token solves.
+These counts exclude the block-boundary factors used on both paths.
+
+Look for `[ska-chol]` in the training log and the benchmark's `fused.log`.
+Rank zero reports totals summed across ranks for each logging window and the
+last partial window at normal completion. Resume starts a new counter window.
+The probe reports only timed forwards. Evaluation, checkpoint recomputation,
+warmup iterations and the mandatory 64-token prefix are excluded.
+
+| W&B metric | Meaning |
+| --- | --- |
+| `ska/chol_fallback_rate` | Flagged blocks divided by eligible blocks across samples, heads and time |
+| `ska/chol_call_rate` | Fraction of eligible layer forwards with at least one flagged block, counted per rank |
+| `ska/chol_fallback_blocks`, `ska/chol_total_blocks` | Raw numerator and denominator for the block rate |
+| `ska/chol_fallback_calls`, `ska/chol_total_calls` | Raw numerator and denominator for the call rate |
+
+The rates are fractions in W&B and percentages on stdout. A final partial
+time block counts once. Sequences of at most 64 tokens have no eligible blocks.

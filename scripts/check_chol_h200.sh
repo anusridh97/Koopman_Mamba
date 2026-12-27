@@ -29,6 +29,7 @@ PY
 launch=(python -m torch.distributed.run --standalone --nproc_per_node=8)
 if [[ "$mode" != bench ]]; then
     python -m pytest -q -s -rs code-tests/test_chol_block.py code-tests/test_chol_wiring.py \
+        code-tests/test_chol_stats.py \
         2>&1 | tee "$out/parity.log"
     "${launch[@]}" scripts/check_chol_ddp.py 2>&1 | tee "$out/ddp.log"
 fi
