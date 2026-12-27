@@ -2,7 +2,7 @@
 
 Use this procedure for the matched 100B experiment. Optimize **sustained aggregate training tokens/s** subject to the requested numerical contract. An estimate, CPU replay or successful compilation cannot establish GPU parity or a speedup. Benchmarking ends with a recommendation unless the task also calls for training.
 
-For the next task use **one H200** and sections 1, 2, 2A and 2B only. Reuse the published controls and run the remaining sweeps, Mamba-only benchmark and launch analysis. Sections 2C–6 cover later work only.
+For the next task use **one H200**. Follow sections 1, 2, 2A and 2B. Use 2C for experiment helpers and targeted verification. The earlier sweep is complete. Sections 3–6 apply only after distributed testing is requested.
 
 ## 1. Start in the repository root
 
@@ -64,65 +64,140 @@ This builds `koopman_lm/kernels/csrc/chol_block.cu` once before DDP. Keep the la
 - On failure, save the first failing seed, shape, tensor, rank and fallback counts. Repeat with the same settings. Isolate the change before continuing. Never relax the comparisons, disable repair or change the ridge, jitter, warm prefix, precision, reduction order or determinism to claim a speedup.
 - Without GPUs, run `OMP_NUM_THREADS=1 python -m pytest -q -rs code-tests/test_chol_block.py code-tests/test_chol_stats.py code-tests/test_chol_wiring.py code-tests/test_blocked_value_readout.py code-tests/test_probe_pdbs.py code-tests/test_ddp_efficiency.py code-tests/test_chol_sweep.py code-tests/test_bench_one_h200.py code-tests/test_h200_launches.py`. Report GPU checks as pending.
 
-### 2A. Next run on one H200 only
+### 2A. Confirm the B=8 finalists and Mamba control on one H200
 
-**Use `--remaining` on this branch.** Read the [benchmark report](docs/benchmarks/h200-1p5b/README.md), [environment](docs/benchmarks/h200-1p5b/environment.txt), [parity results](docs/benchmarks/h200-1p5b/numerical-parity.md) and [profiling results](docs/benchmarks/h200-1p5b/nsight-analysis.md) from `73f99ac` first. Reuse these results. Skip all 18 old B=2 timings, the 14 completed single-GPU bitwise checks, the 95-test GPU run, the pinned/current B2/S8 captures and the completed DDP checks. Eight-GPU timing is still pending. Do not launch DDP, a real-data pilot or training for this task.
+Read the completed [sweep](docs/benchmarks/h200-1p5b-sweep/README.md), [timings](docs/benchmarks/h200-1p5b-sweep/timings.csv), [launch analysis](docs/benchmarks/h200-1p5b-sweep/launch-analysis.md) and [environment](docs/benchmarks/h200-1p5b/environment.txt). Reuse these results. The sweep at fc91217 passed all 32 new bitwise checks. All trials fit with zero fallback. B=8/S=16 reached 17,201 TPS and reserved 118.22 GiB, versus 17,156 TPS for the single B=8/S=8 trial. This 0.26% difference requires confirmation. The Mamba control so far used B=2.
 
-After sections 1 and 2, run the following block once from the repo root. Keep the same environment and idle node for all trials. Use a fresh LAB and the scheduler's existing device mask. No shard is required.
+Keep the same environment and H200 for every trial. The workload is 32 sequences at T=2048, seed 42, BF16 training, FP32 SKA, deterministic mode, five warmups, 50 timed updates, four microsteps and 65,536 tokens/update. Remove the ten parallel SKA branches for the Mamba-2 + SwiGLU control while retaining width, depth and vocabulary.
 
 ```bash
 [[ $GPU_COUNT == 1 ]]
-if command -v nsys >/dev/null; then
-    nsys --version | tee "$LAB/nsys-version.txt"
-else
-    echo "Nsight Systems missing. Collect timings, then load it and resume."
-fi
-python -u scripts/bench_one_h200.py "$LAB/one" --remaining 2>&1 | tee "$LAB/one-run.log"
+CURRENT=$PWD
+git rev-parse HEAD > "$LAB/start.sha"
+python - "$LAB/mamba2.json" <<'PY'
+from dataclasses import asdict, replace
+from experimentation.run.resolve import resolve_run_spec
+from pathlib import Path
+import json, sys
+cfg = replace(resolve_run_spec("configs/runs/peer/ska-1p5b-matched.yaml").model, ska_layer_indices=())
+assert (cfg.d_model, cfg.n_layers, cfg.mlp_type, cfg.compute_precision) == (1440, 43, "swiglu", "bf16")
+Path(sys.argv[1]).write_text(json.dumps(asdict(cfg), indent=2))
+PY
+confirm_probe() {
+    local label=$1 s=$2 steps=$3 r=64 rc=0 mode=${4:-}
+    local -a model=(--model-from-run configs/runs/peer/ska-1p5b-matched.yaml) prefix=() extra=()
+    if (( s == 0 )); then model=(--model_config "$LAB/mamba2.json"); r=0; fi
+    [[ ! -e "$LAB/$label.log" ]] || return 1
+    if [[ $mode == trace ]]; then
+        prefix=(nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none
+                --capture-range=cudaProfilerApi --capture-range-end=stop --output="$LAB/$label")
+        extra=(--nsys)
+    fi
+    "${prefix[@]}" python -u scripts/probe_pdbs.py "${model[@]}" --seq 2048 --pdbs 8 \
+        --effective-batch 32 --deterministic --warmup 5 --steps "$steps" \
+        --readout-block-size "$r" --chol-block-size "$s" "${extra[@]}" \
+        2>&1 | tee "$LAB/$label.log" || rc=$?
+    python - "$LAB/$label" "$s" "$steps" "$rc" <<'PY'
+from pathlib import Path
+from scripts.bench_one_h200 import parse_probe
+import json, sys
+path = Path(sys.argv[1])
+s, steps, rc = map(int, sys.argv[2:])
+row = parse_probe(path.with_suffix(".log").read_text(), 8, 64 if s else 0, s, steps, backbone=s == 0)
+if rc and not (rc == 1 and row["status"] == "OOM"):
+    raise RuntimeError(f"Probe exit {rc}")
+path.with_suffix(".json").write_text(json.dumps(row))
+print(row)
+PY
+}
+# Rotate first position. Use a fresh process for each trial.
+for i in 1 2 3; do
+    case $i in
+        1) order=(8 16 0) ;;
+        2) order=(16 0 8) ;;
+        3) order=(0 8 16) ;;
+    esac
+    for s in "${order[@]}"; do
+        confirm_probe "confirm-s$s-$i" "$s" 50
+    done
+done
+python - "$LAB" <<'PY' | tee "$LAB/confirmation-summary.txt"
+from pathlib import Path
+from statistics import median
+import json, sys
+p = Path(sys.argv[1])
+groups = {}
+for s in (0, 8, 16):
+    rows = [json.loads((p / f"confirm-s{s}-{i}.json").read_text()) for i in (1, 2, 3)]
+    if any(r["status"] != "ok" for r in rows):
+        print(s, "OOM, excluded", rows)
+        continue
+    times = [r["seconds"] for r in rows]
+    groups[s] = times
+    print("Mamba" if s == 0 else f"S={s}", "seconds", times,
+          "median TPS", 65536/median(times), "peak reserved GiB", max(r["reserved_GiB"] for r in rows))
+    if s:
+        print("fallback counts", [(r["fallback_blocks"], r["blocks"], r["fallback_calls"], r["calls"]) for r in rows])
+if 8 in groups and 16 in groups:
+    print("S16/S8 TPS", median(groups[8])/median(groups[16]),
+          "S16 paired wins", sum(b < a for a, b in zip(groups[8], groups[16])))
+if 0 in groups:
+    for s in (8, 16):
+        if s in groups:
+            print(f"S{s} SKA extra time vs Mamba {median(groups[s])/median(groups[0])-1:.2%}")
+PY
 ```
 
-The remaining workload uses T=2048, BF16 training, FP32 SKA, seed 42 and 32 synthetic sequences per update (65,536 tokens). Each unprofiled trial uses a fresh process, five warmups and twenty timed updates. The per-rank workload equals 256/8. Keep the production settings unchanged.
+Report all nine trials, median TPS, memory peaks, actual parameter counts and exact fallback counts. A genuine CUDA OOM is a recorded rejection. Diagnose unexpected failures and resume missing trials with unique labels and identical settings. Require two paired wins and a median gain beyond noise. Within about 2%, favor S=8 unless S=16 has another measured advantage. Keep B=4/S=16 as a backup for distributed memory. The B=8 Mamba control measures marginal SKA cost on this backbone, not Mamba-3. Changing B/S may change floating-point rounding despite same-shape parity. Preserve the B=2/S=8 path for strict continuity.
 
-| Run | Microbatch B | Accumulation | Readout R | Cholesky S |
-|---|---|---|---|---|
-| Mamba-2 + SwiGLU, SKA disabled, three trials | 2 | 16 | 0 | 0 |
-| Current fused | 2 | 16 | 64 | 4, 16 |
-| Current fused | 4 | 8 | 64 | 4, 8, 16 |
-| Current fused | 8 | 4 | 64 | 4, 8, 16 |
+### 2B. Profile and optimize the backward pass and elementwise operations
 
-- First check the **32 remaining cases** with `check_chol_bitwise.py --remaining`. At B=4 and 8 test FP32 seeds 17/43/72 and mixed fallback for every S. Check BF16 SKABlock outputs, gradients and routing for all eight new B/S pairs against the pinned fused kernels at the same shape. Changing shapes can change rounding.
-- Measure all eight cells, including **all three B=8 cells**. Only an explicit CUDA OOM on an alternative timing row counts as an attempted rejection. The probe can return success after OOM. Record it and keep going in new processes. The runner repeats the fastest viable alternative twice more. Never select a one-off result.
-- Check the printed Mamba control has 43 layers, d_model=1440, SwiGLU and `ska_layers=0`. The control removes the ten parallel SKA branches, keeping the backbone and vocabulary. Record the actual parameter counts. This measures Mamba-2 backbone throughput. It has fewer parameters than the SKA model and cannot establish Mamba-3 throughput.
-- Capture **new** two-update traces for the Mamba-only control and feasible B=4/8 at S=8. If neither fits, the runner selects another viable SKA cell and the comparison must disclose its S. If none fit, report the absence of an alternative SKA trace. Never rank profiled timings.
-
-The run stops on failed parity, bad counter denominators, absent evidence or unexpected errors. Inspect `*.partial` and the run log. For a recoverable interruption on the same commit, GPU allocation and software stack, use `python -u scripts/bench_one_h200.py "$LAB/one" --remaining --resume`. It revalidates completed logs. Missing Nsight blocks completion but preserves unprofiled timing results.
-
-### 2B. Audit and investigate launch overhead
+At B=8/S=8 the previous trace showed 97.13% busy time, 0.956 launches/token, 2.578 s backward span/update, 73,010 vectorized elementwise kernels totaling 1,156 ms and three BF16 CUTLASS variants totaling 2,256 ms over two updates. Cholesky, triangular solves and the custom kernel totaled about 133 ms. Profile the missing B=8/S=16 and Mamba B=8 cases. Reuse the old S=8 raw capture if available, otherwise recapture for the same-session comparison. Profile only viable shapes. Exclude profiles from TPS medians.
 
 ```bash
-python scripts/bench_one_h200.py "$LAB/one" --remaining --check
-cat "$LAB/one/summary.txt" "$LAB/one/timings.csv" "$LAB/one/launches.log"
-for log in "$LAB"/one/trace-*-{cuda_gpu_kern_sum,cuda_api_sum,nvtx_gpu_proj_sum}.log; do
-    echo "$log"
-    head -40 "$log"
-done
+trace_finalist() {
+    local s=$1 label="trace-final-s$1"
+    confirm_probe "$label" "$s" 2 trace
+    test -s "$LAB/$label.nsys-rep"
+    for report in cuda_gpu_kern_sum cuda_api_sum nvtx_gpu_proj_sum; do
+        nsys stats --report "$report" --format csv "$LAB/$label.nsys-rep" | tee "$LAB/$label-$report.csv"
+    done
+    python scripts/analyze_h200_launches.py "$LAB/$label.sqlite" | tee "$LAB/$label-launches.txt"
+}
+trace_finalist 16
+trace_finalist 0
+# If the previous S=8 capture is unavailable: trace_finalist 8
 ```
 
-The existing B=2/S=8 trace recorded 499,046 kernels across 131,072 tokens (3.807 launches/token), 8,603 ms of summed kernel durations and 4,106 ms of gaps. The custom Cholesky kernel was 0.81% of summed kernel time. This excludes separate boundary construction, solves and whitening. Reuse the original SQLite export if the earlier operator retained it. For example, set `OLD_SQLITE` to the current fused two-update capture and run `python scripts/analyze_h200_launches.py "$OLD_SQLITE"`. Only the summary is checked into Git.
+Use CUDA runtime correlation IDs across autograd worker threads to associate launches with CPU phase windows. Default NVTX GPU projections missed most backward kernels in the sweep. Use module-level annotations on a separate diagnostic run to identify which shapes and operations account for dominant GEMM and elementwise time. Report forward, backward and optimizer spans, kernel costs and exposed gaps. Avoid adding overlapping API/device durations.
 
-1. Compare launches per token, median and p95 kernel duration, launch API counts and duration, GPU busy fraction and gaps per update across the S=8 microbatches. The analyzer merges all device streams including copies and memsets. For gaps ending with a uniquely correlated kernel, check how much time elapsed before its host launch API began. Report correlation coverage. A long gap alone cannot establish CPU starvation.
-2. Use NVTX GPU projections to separate forward, backward and optimizer time. Inspect the top short, frequently launched kernels, GEMMs, factorization, triangular solves, and CUDA event waits. Review the timeline for the largest exposed gaps. Separate host and device time, overlapping ranges and unclassified work. Do not add API durations to GPU durations.
-3. On the no-fallback path the mask read and warm-prefix jitter check each wait for a CUDA event per SKA call. Expect 320 such waits/update at B=2, 160 at B=4 and 80 at B=8 before other waits. Check whether waits expose idle time. Keep both safeguards. Whole-step CUDA Graph capture would have to handle those host decisions and variable repair indices. If late launches dominate, investigate fixed-shape Mamba/MLP regions separately in a future experiment. If the GPU stays busy, prioritize dominant device kernels instead.
-4. Check the hypothesis against **unprofiled** seconds/update. Larger B also changes matrix shapes and efficiency. A launch-count reduction alone cannot prove a speedup. Attribute gains conservatively and flag differences in environment or capture overhead.
+**Implement and measure at least one promising backward reuse/layout experiment and one elementwise fusion experiment on this H200.** Rank by attributed kernel time at the chosen B=8/S. Keep the incumbent intact, work in separate candidate worktrees, and measure each change independently. If a direction regresses or fails parity, save its patch and logs, revert within the experiment and move to the next target.
 
-Write `$LAB/decision.txt` and return the LAB path, commit, environment, every cell including OOMs, repetitions, median seconds/update and TPS, warmup/allocated/reserved GiB, fallback counts and rates, launch findings, log paths and recommendation. Include Mamba-only TPS and compare with the historical B=2/S=8 **20-step** median (13,069 TPS, 5.0146 s/update). Label the comparison cross-run. Keep the 50-step result (13,145 TPS) separate. Maintain B=2/R=64/S=8 for strict continuity. Mark faster shapes as candidates pending same-session confirmation and DDP testing. **Stop here for this one-GPU task.**
+| Candidate | What to investigate |
+|---|---|
+| SwiGLU gates and backward (`koopman_lm/modules/mlp/swiglu.py`) | Fuse observed pointwise SiLU/multiply work and adjoint if dominant. Preserve intermediate BF16 rounding and gradient reductions. |
+| SKA adjoint (`koopman_lm/kernels/chol_block.py`, `_BlockCore.backward`, `_key_gradient`) | Reuse exact forward key/lagged layouts if rematerialization is costly. Avoid redundant padding, transpose copies and pointwise temporaries. Preserve lag routing and FP32 summation order. |
+| Blocked readout / operator backward (`koopman_lm/kernels/inverse_cholesky.py`) | Measure packed-tile copies, triangular masking, saved intermediates. Cache forward values only if backward recomputes them. |
+| Other dominant kernels | Follow measured attribution in RMSNorm, Mamba, LM-head loss or BF16 GEMMs. Test layout, fusion and workspace reuse while preserving the original weighted loss and precision. |
+
+Avoid spending this round on cross-block Cholesky or full-step CUDA Graphs. The measured opportunity is small at B=8 and full-step capture faces host routing and variable repair indices. Keep every guard. Memory is tight, so evaluate extra caching with its measured peak cost.
+
+Define the helpers in 2C. For each candidate, start at the untouched control commit (or latest verified incumbent), create a detached worktree with `git worktree add --detach "$LAB/ablation-NAME" HEAD` and save the diff. Rebuild in a fresh extension and Triton cache directory. Set S to the confirmed winner. After parity, run `STEPS=50 pair_one NAME "$CURRENT" "$LAB/ablation-NAME" 8 "$S"`. Compare both sides at the same B/S and within this session.
+
+- For SKA changes run `python scripts/check_chol_bitwise.py --sweep` and the GPU pytest suite in 2C. For other kernels add focused tests using the same inputs, parameters and output cotangents on incumbent and candidate. Check output, input and parameter gradient bits including signed zero, shape, dtype and finiteness. Cover actual B=8/T=2048 shapes and relevant edge cases.
+- For every promoted change add a reproducible full-model bitwise comparison at the same B/S. Use identical seed, initialization, synthetic batches and optimizer state. Run two complete optimizer updates with four microsteps each, clipping and fused AdamW. Compare loss bits per microstep, every accumulated gradient before clipping, gradient norm, updated parameters and optimizer moments. Compare fallback counts. Sequential processes with per-tensor SHA256 hashes of contiguous CPU bytes, shape, dtype and stable parameter names avoid holding two models in GPU memory. Check finiteness separately. Preserve the checker and logs. These checks do not establish trajectory-wide bitwise equality.
+- Require three alternating 50-update pairs, at least two wins outside timing noise, matching same-input fallback rates and safe measured peak memory. A changed operation order, precision, guard or failed bitwise test cannot be counted as an exact optimization. Reprofile the winner and rerun paired timing of combined accepted changes against the original incumbent.
+
+Write `$LAB/decision.txt` with the nine confirmation trials, B=8 Mamba comparison, chosen B/R/S, ranked kernel costs, every attempted patch, parity logs, paired medians, measured memory and next steps. Record the selected clean commit in `$LAB/candidate.sha`, keeping `start.sha` unchanged. Save verified patches if commit authorization is absent. If no experiment wins, retain the incumbent and report why. **Stop on one H200.** Do not allocate eight GPUs or start a real-data pilot or training until asked.
+
 
 ### 2C. Full revalidation and optional regression checks
 
-Use this only for a changed model or kernel, incompatible reference, or explicitly requested reruns. For a fresh full screen use a new LAB, run `python -u scripts/bench_one_h200.py "$LAB/one"` and audit with `python scripts/bench_one_h200.py "$LAB/one" --check`. This includes the original controls, 46 bitwise cases, dense tolerance tests, all nine cells, the Mamba control and both pinned/current B2/S8 traces. Never use a supplemental result as a fresh control pair. For close full-screen results, use `STEPS=50 pair_one longer "$V1" "$CURRENT" 2 8` after defining these helpers. Compare at the same B/S, use unique labels, require a lower median outside timing noise and wins in at least two of three pairs. Retain the incumbent on a tie.
+Define the helpers below for 2B. A full rerun, if needed, is `python -u scripts/bench_one_h200.py "$LAB/one"` in a fresh LAB, followed by `python scripts/bench_one_h200.py "$LAB/one" --check`. It covers all original controls and 46 bitwise cases.
 
 ```bash
 CURRENT=$PWD
-V1="$LAB/one/reference"
+V1="$LAB/one/reference"  # only needed after a full screen has prepared the pinned reference
 verify_one() {
     local out=$1
     mkdir -p "$out"
@@ -139,6 +214,9 @@ WARMUP=5 STEPS=20
 single_probe() {
     local label=$1 root=$2 b=$3 r=$4 s=$5
     local log="$LAB/$label.log"
+    local cache_id
+    cache_id=$(printf '%s' "$root" | sha256sum | cut -c1-16)
+    mkdir -p "$CACHE/$cache_id/torch" "$CACHE/$cache_id/triton"
     local -a prefix=() extra=()
     [[ $GPU_COUNT == 1 && ! -e $log ]] || return 1
     if [[ ${6:-} == trace ]]; then
@@ -146,7 +224,8 @@ single_probe() {
                 --capture-range=cudaProfilerApi --capture-range-end=stop --output="$LAB/$label")
         extra=(--nsys)
     fi
-    "${prefix[@]}" python -u "$root/scripts/probe_pdbs.py" \
+    TORCH_EXTENSIONS_DIR="$CACHE/$cache_id/torch" TRITON_CACHE_DIR="$CACHE/$cache_id/triton" \
+        "${prefix[@]}" python -u "$root/scripts/probe_pdbs.py" \
         --model-from-run configs/runs/peer/ska-1p5b-matched.yaml \
         --seq 2048 --pdbs "$b" --effective-batch 32 --deterministic \
         --warmup "$WARMUP" --steps "$STEPS" --readout-block-size "$r" \
@@ -166,16 +245,24 @@ pair_one() {
             single_probe "$tag-new-$i" "$right" "$b" 64 "$s"
         fi
     done
-    python - "$LAB" "$tag" "$b" <<'PY' | tee "$LAB/$tag-summary.txt"
+    python - "$LAB" "$tag" "$b" "$s" "$STEPS" <<'PY' | tee "$LAB/$tag-summary.txt"
 from pathlib import Path
 from statistics import median
+from scripts.bench_one_h200 import parse_probe
 import sys
-lab, tag, b = sys.argv[1:]
-def seconds(side, i):
-    lines = (Path(lab) / f"{tag}-{side}-{i}.log").read_text().splitlines()
-    row, = [p for p in map(str.split, lines) if len(p) == 9 and p[0] == b and p[2] == "32"]
-    return float(row[6])
-pairs = [(seconds("old", i), seconds("new", i)) for i in (1, 2, 3)]
+lab, tag, b, s, steps = sys.argv[1:]
+def row(side, i):
+    log = (Path(lab) / f"{tag}-{side}-{i}.log").read_text()
+    result = parse_probe(log, int(b), 64, int(s), int(steps))
+    assert result["status"] == "ok", result
+    print(side, i, result)
+    return result
+pairs = []
+for i in (1, 2, 3):
+    old, new = row("old", i), row("new", i)
+    for key in ("params", "fallback_blocks", "blocks", "fallback_calls", "calls"):
+        assert old[key] == new[key], (key, old, new)
+    pairs.append((old["seconds"], new["seconds"]))
 old, new = map(median, zip(*pairs))
 print("s/update", pairs, "wins", sum(y < x for x, y in pairs))
 print(f"Median TPS {65536/old:,.0f} -> {65536/new:,.0f}, speedup {old/new:.4f}x")
@@ -183,10 +270,11 @@ PY
 }
 ```
 
-If profiling identifies a regression, prioritize the four isolation experiments in section 4 by measured cost. For each authorized one-change experiment, prepare the detached worktree described in section 4, then run this block with a unique name matching that worktree. Keep the current driver and config fixed.
+For a new candidate, set `name` and the selected `S` (8 or 16), and run the following after implementing the isolated change. Use the full-model gate in 2B before timing.
 
 ```bash
 name=packing
+S=8
 (
     cd "$LAB/ablation-$name"
     export PYTHONPATH="$PWD" TORCH_EXTENSIONS_DIR="$CACHE/$name/torch" TRITON_CACHE_DIR="$CACHE/$name/triton"
@@ -194,11 +282,12 @@ name=packing
     git diff > "$LAB/$name.patch"
     build_chol 2>&1 | tee "$LAB/$name-build.log"
     verify_one "$LAB/$name-verify"
-    pair_one "$name" "$CURRENT" "$PWD" 2 8
 )
+# After candidate-specific and full-model parity in 2B:
+STEPS=50 pair_one "$name" "$CURRENT" "$LAB/ablation-$name" 8 "$S"
 ```
 
-Rerun the full screen on the clean final commit after a kernel or model change. Save the recommendation, exact B/R/S, paired medians, memory headroom, fallback counts, rejected cases and reasons in `$LAB/decision.txt`. Include paths to the verification and timing logs. Keep the pinned control and the strongest verified candidate. If nothing improves, report that finding and retain the incumbent. Do not scale unresolved correctness failures or extrapolate eight-GPU TPS. For a single-GPU task stop here and report the absolute LAB path.
+For a verified winner rerun the gates on the final clean commit. Retain all evidence and stop on one GPU.
 
 ## 3. Validate on one node with eight H200s
 
@@ -206,9 +295,8 @@ Only when distributed testing is requested, start a fresh allocation and shell. 
 
 ```bash
 [[ $GPU_COUNT == 8 && -s "$ONE_LAB/decision.txt" ]]
-audit=()
-if [[ $(cat "$ONE_LAB/one/scope") == remaining ]]; then audit=(--remaining); fi
-python scripts/bench_one_h200.py "$ONE_LAB/one" --check "${audit[@]}"
+test -s "$ONE_LAB/confirmation-summary.txt"
+# Consult 2B decision and exact final parity/paired evidence before launching.
 cmp "$ONE_LAB/candidate.sha" "$LAB/candidate.sha"
 cat "$ONE_LAB/decision.txt"
 OUT_DIR="$LAB/verify" bash scripts/check_chol_h200.sh verify
@@ -217,7 +305,7 @@ OUT_DIR="$LAB/verify" bash scripts/check_chol_h200.sh verify
 Require successful `bitwise.log` and `ddp-bitwise.log` with no skipped GPU checks. Inspect `parity.log` and `ddp.log` for dense tolerance checks. Repeat the fixed controls below, then retest the single-GPU finalists with DDP. Only this stage measures communication and aggregate TPS.
 
 
-Use separate result directories. The scripts overwrite files within a directory. Start at microbatch B=2, Cholesky block S=8, readout R=64. Hold T=2048, global batch 256 and the optimizer settings fixed. Each update processes 524,288 tokens. Accumulation is 32/B on eight ranks.
+Use unique result directories. Start at B=2/S=8/R=64 with T=2048 and global batch 256, giving 524,288 tokens/update and accumulation 32/B.
 
 ```bash
 export PDBS=2 CHOL_BLOCK=8 WARMUP=5 STEPS=20
@@ -275,6 +363,7 @@ probe b2-s4 2 64 4 "${ddp[@]}"
 probe b2-s16 2 64 16 "${ddp[@]}"
 probe b4-s8 4 64 8 "${ddp[@]}"
 probe b8-s8 8 64 8 "${ddp[@]}"
+probe b8-s16 8 64 16 "${ddp[@]}"
 ```
 
 For a fresh run, retest shortlisted B=4 or B=8 variants with e.g. `probe b4-s16 4 64 16 "${ddp[@]}"`. Retest the finalists at least three times and compare with the same B and DDP options when attributing gains. On OOM, let torchrun terminate its workers and retry the smaller batch in a new process group. Never change the effective batch to fit.
@@ -306,7 +395,7 @@ Check the diff and printed shapes. Only the test inputs, block size, DDP setting
 
 ## 4. If gains disappear
 
-On one GPU use the required traces from 2A and the ablation commands in 2C. The wrapper and previous-version launch below are eight-GPU only. Profile the relevant B/S after unprofiled timing. The wrapper always enables R=64 and both DDP options. With Nsight Systems on PATH, this records two updates after warmup and creates one report per rank.
+On one GPU use the traces and optimization loop in 2B and the helpers in 2C. The wrapper and previous-version launch below are eight-GPU only. Profile the relevant B/S after unprofiled timing. The wrapper always enables R=64 and both DDP options. With Nsight Systems on PATH, this records two updates after warmup and creates one report per rank.
 
 ```bash
 OUT_DIR="$LAB/trace" PDBS=2 CHOL_BLOCK=8 STEPS=2 bash scripts/check_chol_h200.sh profile
@@ -323,7 +412,7 @@ Inspect all eight timelines for the slow rank. Profiling overhead makes these tr
 | Current fused loses to `baseline` | Recheck on the same node in reverse order. Use the previous fused checkout below if it wins. Keep the current branch intact. |
 | Synthetic TPS rises but shard TPS falls | Check dataloader stalls, storage, CPU allocation, checkpoint pauses and fallback on real examples. Prefer the stable real-data result. |
 
-For the four latest changes there are no independent CLI switches. If investigating a regression, create a separate detached worktree per change with `git worktree add --detach "$LAB/ablation-NAME" HEAD`. Change one thing at a time under `koopman_lm/kernels/`, rebuild in a fresh extension directory, verify, and rerun the same probe. Use the profiler to prioritize.
+For regressions, isolate one historical change per detached worktree, rebuild with a fresh cache, verify, and rerun the matched probe.
 
 - **Host waits** — defer the mask transfer until after the compact call and use the original jitter check in the warm and repair paths. Preserve both guards and counters.
 - **Coefficient cache** — set `cache_coefficients=False` at the `cuda_chol_core` call to `_hybrid`. Check memory and backward time.
@@ -344,7 +433,7 @@ probe v1-confirm 2 64 8 "${ddp[@]}"
 
 ## 5. Prepare the measured winner for one node
 
-Run from the selected clean checkout. Use a fresh directory for each candidate. The checked-in YAML inherits **eight nodes** and a site-specific shard. Generate an external override. Set `SHARD_DIR` to the real tokenized FineWeb shard with `meta.json`, `train.bin` and optional `weights.bin`. The tokenizer must be available in the training environment. The following values are the initial fused candidate. Replace them with the verified winner from the table and probes. NS controls no_sync and BV controls bucket views.
+From the selected clean checkout, override the eight-node YAML. Set `SHARD_DIR` to the matched shard with `meta.json`, `train.bin` and optional `weights.bin`. Replace B/R/S/NS/BV with the verified winner.
 
 ```bash
 export B=2 R=64 S=8 NS=1 BV=1
