@@ -46,6 +46,7 @@ BETA_POLICIES = frozenset({"learned", "one", "head_scalar", "linear"})
 IDENTITY_TRANSPARENT_DEFAULTS = {
     "ska_beta_policy": "learned",
     "ska_readout_block_size": 0,
+    "ska_chol_block_size": 0,
 }
 
 
@@ -292,8 +293,19 @@ class KoopmanLMConfig:
     # Only factor the value readout into blocks. Zero preserves the dense
     # reduction order and the identities of existing configs/checkpoints.
     ska_readout_block_size: int = 0
+    # Independent of the value readout. Zero retains per-token batched
+    # Cholesky. Positive values request the fused rank-32 CUDA update.
+    ska_chol_block_size: int = 0
 
     def __post_init__(self):
+        if type(self.ska_chol_block_size) is not int or self.ska_chol_block_size not in (0, 4, 8, 16):
+            raise ValueError("ska_chol_block_size must be 0, 4, 8 or 16")
+        if self.ska_chol_block_size and (
+            not self.ska_inverse_cholesky or self.ska_precision != "fp32"
+            or self.ska_rank != 32 or self.ska_power_K != 1
+        ):
+            raise ValueError("ska_chol_block_size requires ska_inverse_cholesky, "
+                             "ska_precision='fp32', ska_rank=32 and ska_power_K=1")
         if type(self.ska_readout_block_size) is not int or self.ska_readout_block_size < 0:
             raise ValueError("ska_readout_block_size must be a nonnegative integer")
         if self.ska_readout_block_size and not self.ska_inverse_cholesky:

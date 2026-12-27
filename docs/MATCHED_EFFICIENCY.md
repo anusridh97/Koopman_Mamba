@@ -81,3 +81,50 @@ and DDP communication. It reuses batches on device and excludes dataset I/O,
 evaluation, scheduling and checkpointing. Repeat with the same global batch
 on multiple nodes using the cluster's torchrun rendezvous. Compare tokens/s/GPU
 for GPU-hour efficiency and total tokens/s for time to completion.
+
+## Compact incremental Cholesky on eight H200s
+
+Use one shell on a single reserved eight-GPU node in the existing Mamba training
+environment. CUDA PyTorch, a matching toolkit with nvcc, Ninja, pytest,
+mamba_ssm and causal_conv1d must be available. Keep all eight devices visible.
+From the repository root, run
+
+```bash
+OUT_DIR="$PWD/chol-$(date +%Y%m%d-%H%M%S)" bash scripts/check_chol_h200.sh all
+```
+
+Use `verify` or `bench` in place of `all` to run individual phases. The
+script builds the extension once for SM90. A failed numerical test stops
+the combined command. The single-GPU tests compare CUDA against an independent
+FP64 compact recurrence, then check output and all input gradients against
+the original dense FP32 path at T=2048. The eight-rank BF16 check compares
+the matched SKA residual, residual input gradients and DDP parameter gradients
+over two microbatches with the same weights and rank-specific inputs. The
+relative L2 thresholds are 3e-4 for FP32 full-head parity and 1e-2 for BF16.
+These tests measure local agreement, not long-run loss-curve equivalence.
+
+The four 1.5B synthetic runs hold the microbatch, initialization, synthetic
+examples, sequence length and global batch fixed. The default is 2 sequences
+per GPU, 16 microsteps/update, 5 warmup and 20 timed updates. Each case uses
+a fresh torchrun. Override PDBS, WARMUP, STEPS or CHOL_BLOCK in the environment.
+The summary reports the ratio of seconds per optimizer update. Values above
+1 mean faster. The original settings here use the updated probe and runtime
+on this branch. The comparison isolates the opt-in features. No shard,
+checkpoint, training submission or cluster scheduler is required by the probe.
+
+The default model uses ska_chol_block_size=0. The opt-in comparison
+[ska-1p5b-matched-chol8.yaml](../configs/runs/peer/ska-1p5b-matched-chol8.yaml)
+requests block size 8, rank 32, FP32 SKA, K=1, readout size 64 and the same
+DDP options as the readout comparison. It still describes the full 64-GPU job.
+
+[Appendix C.3](https://arxiv.org/html/2612.00246v1) gives the compact
+positive rank-k update. A warp applies it to only the earlier writes in
+its block. A second call applies the transposed operator in backward.
+PyTorch computes boundary factors, the reverse prefix contractions and the
+value readout. The first 64 positions retain dense per-token factorization.
+Two conservative heuristics flag a later tile if tr(G^-1) exceeds 32 or
+tr(G) tr(G^-1) exceeds 32^3. Failed factorizations are also flagged. The
+guard checks only prior keys. It incurs a host scalar check. If any tile
+is unsafe, the layer also computes the dense reference for selection,
+which can reduce speed and increase peak memory. These thresholds are
+empirical. Review measured performance before using the training config.

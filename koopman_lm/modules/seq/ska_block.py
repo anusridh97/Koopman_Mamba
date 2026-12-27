@@ -61,6 +61,7 @@ class SKABlock(nn.Module):
             exact_intrachunk=getattr(cfg, 'ska_exact_intrachunk', False),
             inverse_cholesky=getattr(cfg, 'ska_inverse_cholesky', False),
             readout_block_size=getattr(cfg, 'ska_readout_block_size', 0),
+            chol_block_size=getattr(cfg, 'ska_chol_block_size', 0),
             prefix_scan=getattr(cfg, 'ska_prefix_scan', False),
             prefix_scan_block_size=getattr(cfg, 'ska_prefix_scan_block_size', 32),
             prefix_scan_jitter=getattr(cfg, 'ska_prefix_scan_jitter', 0.0),

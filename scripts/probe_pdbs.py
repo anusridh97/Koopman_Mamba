@@ -49,6 +49,8 @@ def _parse_args(argv, world):
     ap.add_argument("--gradient-as-bucket-view", action="store_true")
     ap.add_argument("--deterministic", action="store_true")
     ap.add_argument("--readout-block-size", type=int, help="override SKA readout block size (0 disables)")
+    ap.add_argument("--chol-block-size", type=int, choices=(0, 4, 8, 16),
+                    help="override fused CUDA Cholesky block size (0 disables)")
     args = ap.parse_args(argv)
     try:
         sizes = [int(s) for s in args.pdbs.split(",")]
@@ -141,6 +143,8 @@ def _model_config(args):
     cfg = replace(cfg, max_seq_len=args.seq)
     if args.readout_block_size is not None:
         cfg = replace(cfg, ska_readout_block_size=args.readout_block_size)
+    if args.chol_block_size is not None:
+        cfg = replace(cfg, ska_chol_block_size=args.chol_block_size)
     if cfg.compute_precision not in ("bf16", "fp32"):
         raise ValueError("probe supports the pretraining launcher's bf16 and fp32 modes only")
     return cfg
@@ -182,7 +186,8 @@ def main(argv=None):
               f"params={sum(p.numel() for p in raw_model.parameters()):,}")
         print(f"d_model={cfg.d_model} layers={cfg.n_layers} ska_rank={cfg.ska_rank} "
               f"ska_layers={len(cfg.ska_layer_indices)} backend={cfg.ska_backend} "
-              f"readout_block_size={cfg.ska_readout_block_size}")
+              f"readout_block_size={cfg.ska_readout_block_size} "
+              f"chol_block_size={cfg.ska_chol_block_size}")
         print(f"no_sync={args.no_sync} gradient_as_bucket_view={args.gradient_as_bucket_view} "
               f"deterministic={args.deterministic} warmup={args.warmup} steps={args.steps}")
         print("Synthetic shard batches | max per-rank GiB | slowest rank timing", flush=True)

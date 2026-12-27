@@ -168,7 +168,8 @@ def blocked_value_readout(x, xk, vbar, block_size):
     return local.transpose(2, 3).reshape(B, blocks * S, H, vbar.shape[-1])[:, :T]
 
 
-def ska_exact_inverse_cholesky(x_n, zq_n, v_w, ridge, K, *, readout_block_size=0):
+def ska_exact_inverse_cholesky(x_n, zq_n, v_w, ridge, K, *, readout_block_size=0,
+                               chol_block_size=0):
     """Full small-rank path: exact per-token stats -> batched P -> matmul core.
 
     Inputs follow the v1.1 symmetric convention (see symmetric_key_value):
@@ -180,6 +181,17 @@ def ska_exact_inverse_cholesky(x_n, zq_n, v_w, ridge, K, *, readout_block_size=0
     """
     if type(readout_block_size) is not int or readout_block_size < 0:
         raise ValueError("readout_block_size must be a nonnegative integer")
+    if type(chol_block_size) is not int or chol_block_size not in (0, 4, 8, 16):
+        raise ValueError("chol_block_size must be 0, 4, 8 or 16")
+    if chol_block_size:
+        if K != 1:
+            raise ValueError("the fused block Cholesky kernel supports only K=1")
+        from .chol_block import cuda_chol_core
+        xk = cuda_chol_core(x_n, zq_n, ridge, chol_block_size)
+        if readout_block_size:
+            return blocked_value_readout(x_n, xk, v_w, readout_block_size)
+        cv = exclusive_cumsum(v_w.unsqueeze(-1) * x_n.unsqueeze(-2), dim=1)
+        return (cv @ xk.unsqueeze(-1)).squeeze(-1)
     Gf, Mf, Cf, qf, (B, T, H, P) = exact_stats(
         x_n, x_n, zq_n, v_w, ridge, materialize_cv=(readout_block_size == 0))
     Pf = prefix_inverse_factors(Gf)

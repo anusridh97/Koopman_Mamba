@@ -110,8 +110,18 @@ class SKAModule(nn.Module):
                  exact_intrachunk=False, inverse_cholesky=False,
                  prefix_scan=False, prefix_scan_block_size=32,
                  prefix_scan_jitter=0.0, norm_clip_c=None,
-                 precision='fp32', beta_policy='learned', readout_block_size=0):
+                 precision='fp32', beta_policy='learned', readout_block_size=0,
+                 chol_block_size=0):
         super().__init__()
+        if type(chol_block_size) is not int or chol_block_size not in (0, 4, 8, 16):
+            raise ValueError("chol_block_size must be 0, 4, 8 or 16")
+        if chol_block_size and (
+            prefix_scan or not inverse_cholesky or precision != "fp32"
+            or rank != 32 or power_K != 1
+        ):
+            raise ValueError("chol_block_size requires the inverse_cholesky path, "
+                             "precision='fp32', rank=32 and power_K=1")
+        self.chol_block_size = chol_block_size
         if type(readout_block_size) is not int or readout_block_size < 0:
             raise ValueError("readout_block_size must be a nonnegative integer")
         if readout_block_size and (prefix_scan or not inverse_cholesky):
@@ -518,7 +528,8 @@ class SKAModule(nn.Module):
                     ska_exact_inverse_cholesky)
                 Y = ska_exact_inverse_cholesky(
                     x_n, zq_n, v_w, self.ridge_eps, self.power_K,
-                    readout_block_size=self.readout_block_size)  # (B,T,H,P)
+                    readout_block_size=self.readout_block_size,
+                    chol_block_size=self.chol_block_size)  # (B,T,H,P)
                 gamma_apply = self._resolve_gamma()
                 if isinstance(gamma_apply, float):
                     if gamma_apply != 1.0:

@@ -1,0 +1,6 @@
+# Opt in to the fused rank-32 Cholesky update. This inherits the full
+# 64-GPU training job. Benchmark the kernel before starting a fresh run.
+extends: ska-1p5b-matched-block64.yaml
+name: ska-1p5b-matched-chol8
+model:
+  ska_chol_block_size: 8
