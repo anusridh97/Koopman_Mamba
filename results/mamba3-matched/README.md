@@ -19,8 +19,9 @@ directory; nothing is typed in by hand.
 | Mamba-3 MIMO 444M | — | 12.8569 | 16.21 | 45.35 | 52.48 | 70.02 | 70.33 | 35.75 | 56.04 | 55.00 | 51.08 | 61.07 | 27.60 |
 | Mamba-3 SISO 443M | — | 12.8578 | 17.25 | 43.55 | 52.10 | 70.13 | 68.48 | 34.39 | 56.67 | 54.22 | 50.62 | 55.47 | 29.00 |
 
-- **Held-out PPL**: our FineWeb-Edu validation shard (documents 0–19,999 of
-  `sample/100BT/000_00000.parquet`, 18,997,248 tokens, Llama-3.1 tokenizer),
+- **Held-out PPL**: our FineWeb-Edu validation shard: the first 18,022
+  documents of `sample/100BT/000_00000.parquet`, drawn from the 20,000 documents
+  the training shard skips (18,997,248 tokens scored, Llama-3.1 tokenizer),
   sequence length 2,048. It is NOT comparable to perplexities quoted in the
   Mamba-3 paper, which use a different held-out split — only to the other rows
   here.
@@ -53,38 +54,62 @@ LAMBADA runs as `tasks/lambada_openai_encfg.yaml`: the stock task with only the
 dataset config name changed (`default` → `en`) so it loads from the offline
 cache. The metric definitions are untouched.
 
-## RULER (ours only)
+## RULER at 2K: Echo 1.5B matched vs Mamba-3 SISO 1.5B
 
 NVIDIA RULER reference generators and scorer, greedy decoding,
-`scripts/ruler_predict.py`, 1.5B matched checkpoint:
+`scripts/ruler_predict.py`, 12 tasks at 2K (`qa_2` has no 2K data), the
+identical 50 samples and prompts for both models (verified sample by sample).
+Mamba-3 runs on upstream `mamba_ssm` with fixed-length right-padding
+(`--pad_to 2176`), which was gated before the run to be token-identical to
+unpadded decoding for SISO (job 652647: PASS).
 
-- **2K context: mean 42.80** over 12 tasks. Some tasks have fewer than 50
-  samples (31–41) because the generator could not fit every sample under 2K;
-  `qa_2` has no 2K data.
-- **4K context: mean 16.94** over 13 tasks (50 samples each). The model was
-  trained at 2,048 tokens, so 4K is beyond its training length.
+| Task | Echo 1.5B matched | Mamba-3 SISO 1.5B |
+|---|---|---|
+| niah_single_1 | 100.0 | 98.0 |
+| niah_single_2 | 100.0 | 100.0 |
+| niah_single_3 | 82.0 | 2.0 |
+| niah_multikey_1 | 22.0 | 38.0 |
+| niah_multikey_2 | 0.0 | 0.0 |
+| niah_multikey_3 | 0.0 | 0.0 |
+| niah_multivalue | 55.5 | 40.5 |
+| niah_multiquery | 67.0 | 48.5 |
+| vt | 18.8 | 6.8 |
+| cwe | 1.0 | 4.2 |
+| fwe | 27.33 | 51.33 |
+| qa_1 | 42.0 | 48.0 |
+| **Mean** | **42.97** | **36.44** |
 
-Per-task scores are in `ruler/*/summary.csv`.
+Files: `ruler/ours-1p5b-matched-2k-50/`, `ruler/mamba3-siso1p5b-2k-50/`.
 
-**No Mamba-3 RULER numbers are reported.** The Mamba-3 RULER runs from Sep 26
-used `mamba_ssm` v2.3.2.post1, which predates Mamba-3 LM support and corrupts
-the MIMO forward pass (held-out PPL 11.50 vs 9.70 with upstream), so they are
-withdrawn. A rerun with upstream is blocked for MIMO: the fixed-length
-right-padding the decode loop needs to avoid per-token kernel recompiles is
-exact for SISO but not for MIMO (logit difference 0.15).
+Caveats:
+- **niah_single_3 is a format failure for SISO, not a retrieval miss.** On 49
+  of 50 samples SISO echoes the question ("the special magic uuid for … ")
+  instead of emitting the UUID, under RULER's reference prompt and greedy
+  decoding. The Mamba-3 paper reports 81.4 for SISO on this task at 2K
+  (Table 4) using lm-eval's RULER implementation, so the gap here is a
+  prompt-format effect as much as retrieval. Both models saw identical
+  prompts, so the comparison is fair, but do not read 82 vs 2 as a retrieval
+  claim.
+- **2K is not RULER's standard configuration** (which starts at 4K); both
+  models were trained at 2K. Label it as such.
+- `ruler/ours-1p5b-matched-2k/` (mean 42.80) is the earlier scoring of the same
+  predictions restricted to 31–41 samples per task, to match a since-withdrawn
+  MIMO run. Use the 50-sample files above.
+- **4K (beyond training length): Echo 16.94** over 13 tasks
+  (`ruler/ours-1p5b-matched-4k/`); no Mamba-3 4K run.
 
-## Agreement with the Mamba-3 paper
-
-Our measurements of the released checkpoints track the paper's Table 3
-closely, which checks that the harness is set up the same way. Avg-7, ours vs
-paper: MIMO 1.5B 56.71 vs 57.6, SISO 1.5B 56.44 vs 56.4, MIMO 444M 51.08 vs
-51.0, SISO 443M 50.62 vs 49.8. The paper's ordering MIMO > SISO also holds at
-both sizes in our measurement, on both Avg-6 and Avg-7.
+**No Mamba-3 MIMO RULER.** The Sep 26 Mamba-3 runs used `mamba_ssm`
+v2.3.2.post1, which predates Mamba-3 LM support and corrupts its forward pass
+(held-out PPL 11.50 vs 9.70 for MIMO, 10.69 vs 10.06 for SISO), so they are
+withdrawn. On upstream, full-prefix decoding recompiles the TileLang MIMO
+kernel every token (~13 s/token), and the fixed-length padding workaround is
+not exact for MIMO (logit difference 0.15). Upstream open work that may fix
+this: PR #1107 (Triton fallback for `Mamba3.step`, SISO), PR #1100 / issue
+#1098 (rotary inference kernel bug), branch
+`copilot/update-mamba3-kernels-for-tilelang-cache` (MIMO recompile churn).
 
 ## Missing / pending
 
-- **Mamba-3 SISO 1.5B RULER (2K)**: pad-equivalence gate passed (job 652647);
-  the 12-task array (job 652648) is queued.
 - **Mamba-3 MIMO RULER**: blocked, see above.
 - **Echo 440M RULER**: not completed.
 - **Param counts for Mamba-3 MIMO 444M and SISO 443M**: not recorded here.

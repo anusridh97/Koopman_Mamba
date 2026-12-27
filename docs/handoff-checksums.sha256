@@ -1,0 +1,11 @@
+1704ce48f5611656241f6b38a8c93fd792afc5b2e40abf03477ac3c67f83eab8  /scratch/m000151/cody1212/pm06-migration/mamba3/matched/ska-1p5b-matched.4bcf38f4/seed42.f02e4a8f/final/model.pt
+c9cd9ee6ef9c63ff7f881aa09553e88e3165a9ddf2336d5612a405898cf9a7c5  /scratch/m000151/cody1212/pm06-migration/mamba3/matched/ska-440m-matched.8afec083/seed42.9bc31a15/final/model.pt
+234ae481859b621f1f705dcd1d1219cb847d9f7e7a8d3182d2e3f619bee60133  /scratch/m000151/cody1212/pm06-migration/mamba3/peer/ska-1p5b-peer.9d31b982/seed42.f6bf6e86/final/model.pt
+cf6b18379dce36bbd5bf32648e0c368e1dc7371fa9f7be81792450440042203c  /scratch/m000151/cody1212/pm06-migration/mamba3/matched/ska-1p5b-matched.4bcf38f4/seed42.f02e4a8f/step_190000/model.pt
+7edc44c402247870ee505b47452a26e61edef9ddffb3602f8afcf94223c823a9  /scratch/m000151/cody1212/pm06-migration/mamba3/matched/ska-440m-matched.8afec083/seed42.9bc31a15/step_190000/model.pt
+0a631c0a61155ae112661a8005d2fa59694fd6744c08641a5bed834fc20c9051  /scratch/m000151/cody1212/runs/ska-180m-nonembed.001e8008/seed42.58340954/resume.pt
+3684646abbf2ee013968226994925c4545631bda20bfed3702719d22f97fa35c  /scratch/m000151/cody1212/runs/ska-180m-nonembed.001e8008/seed42.58340954/step_160028/model.pt
+2a63649e92f6e73b4f70afb6f94621640f0ab030045afa87d77f99a7503d19fe  /scratch/m000151/cody1212/pm06-migration/tok100b/shard/meta.json
+5957d28cacf68c0f00659d26f442b9f526e48525fd73de7f4600efc2adbd7c36  /scratch/m000151/cody1212/pm06-migration/tok100b/val/meta.json
+8fabafbf3b2ef782a09b4dc45f85e28f3554a95e21425dcb0cee95ebcf22c253  /scratch/m000151/cody1212/pm06-migration/tok100b/val/train.bin
+b8c30081e33a8a1bc1e85fd1fcae3e6e6e3cb693d8fe0cee2d4efb3c5567ee94  /scratch/m000151/cody1212/pm06-migration/tok100b/val/weights.bin
