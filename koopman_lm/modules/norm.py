@@ -26,6 +26,13 @@ def make_norm(d_model: int, norm_type: str = "layernorm", eps: float = 1e-5) -> 
     if kind in {"rmsnorm", "rms"}:
         if not hasattr(nn, "RMSNorm"):
             raise RuntimeError("RMSNorm requires a PyTorch build with torch.nn.RMSNorm")
+        if d_model == 1440:
+            try:
+                from .fused_rmsnorm import MatchedRMSNorm
+            except ImportError:
+                pass
+            else:
+                return MatchedRMSNorm(d_model, eps=eps)
         return nn.RMSNorm(d_model, eps=eps)
     raise ValueError(f"unknown norm_type={norm_type!r}; expected layernorm or rmsnorm")
 
