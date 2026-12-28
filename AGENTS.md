@@ -1,8 +1,8 @@
 # Matched 1.5B SKA training on one H200, then eight
 
-Use this procedure for the matched 100B experiment. Optimize **sustained aggregate training tokens/s** subject to the requested numerical contract. An estimate, CPU replay or successful compilation cannot establish GPU parity or a speedup. Benchmarking ends with a recommendation unless the task also calls for training.
+Use this procedure for the matched 100B experiment. Optimize **sustained aggregate training tokens/s** subject to the requested numerical contract. An estimate, CPU replay or successful compilation cannot establish GPU parity or a speedup. This task authorizes the staged path below: one-H200 tests, eight-H200 validation, a short real-data pilot, then the fresh matched 100B-token run only if every gate passes. Do not skip gates or start an unverified run.
 
-For the next task use **one H200**. Follow sections 1, 2 and 2A–2C. The original sweep, S=8/S=16 confirmation and unmodified Mamba B=8 control are complete. Recover and commit the two validated local patches, screen B=16, optimize the Mamba projection, and rerun the matched final Mamba control. Sections 3–6 apply only after distributed testing is explicitly requested.
+For the next task use **one H200**. Follow sections 1, 2 and 2A–2C. The original sweep, S=8/S=16 confirmation and unmodified Mamba B=8 control are complete. Recover and commit the two validated local patches, screen B=16, optimize the Mamba projection, and rerun the matched final Mamba control. After the single-GPU exit gate passes, proceed to sections 3–6 on one node of eight H200s. Do not keep searching for marginal single-GPU gains once the required experiments are resolved. Use the measured winner, not a projected TPS.
 
 ## 1. Start in the repository root
 
@@ -86,7 +86,7 @@ S=16 was only 0.43% faster than S=8 (17,248 vs 17,175) and saved 0.02 GiB reserv
 
 ### 2B. Single-H200 optimization and selection
 
-Define the helpers in 2C first. All timing is unprofiled, deterministic, with 32 sequences/update, T=2048, 65,536 tokens/update, seed 42, five warmups and 50 timed updates, and includes backward, clipping and fused AdamW. Keep the same H200/environment, actual parameter counts and optimizer schedule. Use fresh processes and separate caches for each checkout; record fallback counts, peak allocated and reserved GiB, timing medians and ranges. No real-data or distributed run in this round.
+Define the helpers in 2C first. All timing is unprofiled, deterministic, with 32 sequences/update, T=2048, 65,536 tokens/update, seed 42, five warmups and 50 timed updates, and includes backward, clipping and fused AdamW. Keep the same H200/environment, actual parameter counts and optimizer schedule. Use fresh processes and separate caches for each checkout; record fallback counts, peak allocated and reserved GiB, timing medians and ranges. No real-data or distributed run during this single-GPU phase; proceed only after its exit gate.
 
 **B=16 feasibility and throughput.** After the combined patches pass B=8 parity and paired timing, try B=16/R=64/S=8 (two microsteps) in a fresh process with five warmups and two measured updates for the memory/finite-loss screen. If a genuine CUDA OOM occurs, record the failing phase and peak if available; do not count it as a timing result. Do not change the effective batch, sequence length, checkpointing, precision or optimizer to make it fit. If viable, extend shape-specific numerical checks to B=16, including same-shape incumbent/candidate parity. If the full prepatch B=16 control OOMs, use isolated same-shape operator tests, a validated memory-bounded reference for full-model parity if possible, and explicitly label the missing full-model reference; do not promote B=16 under the exact gate until resolved. If feasible and verified, run three 50-update B=8 versus B=16 pairs at the same accepted commit. Rotate order (B=8 first in pairs 1 and 3, B=16 first in pair 2). Compare time/update, not microstep latency. B=16 is a fresh-run experiment; retain B=8 unless B=16 wins beyond measured noise and leaves safe headroom for later DDP. B=4/S=16 is a backup; do not retest completed shapes without a reason.
 
@@ -129,7 +129,7 @@ done
 
 For memory comparisons, reserve headroom using the maximum observed PyTorch reservation and device-level memory, not just peak allocated. Confirm no other processes and account for non-PyTorch allocations; a single-GPU fit does not guarantee DDP fit.
 
-**Exit gate.** Write $LAB/decision.txt and $LAB/confirmation-summary.txt with historical evidence links (do not rerun the old confirmation), final clean commit, patch provenance, all parity logs, B=16 outcome, all attempted/accepted/rejected projection experiments, paired results including the final matched Mamba control, ranked profiler costs, exact B/R/S shortlist and fallback to B=8 or B=4, memory and predicted scaling limitations. Include the final code diff/commit IDs and environment in a new tracked benchmark report with CSV of all fresh unprofiled trials; do not alter the historical results. Verify the final clean implementation commit again. Commit the report and record the exact final HEAD in $LAB/candidate.sha (keep start.sha unchanged); push to the authorized branch after checking the remote has not advanced, using a normal fast-forward push. If the remote advanced, integrate without overwriting others and rerun affected checks. A missing patch, failed bitwise gate, unexplained OOM, absent Mamba control or unstable timing is a blocker to promotion, not permission to extrapolate. A genuine B=16 OOM or unsuccessful GEMM experiment is an acceptable documented rejection. **Stop on one H200.** Do not allocate eight GPUs or run the real-data pilot until explicitly requested.
+**Exit gate.** Write $LAB/decision.txt and $LAB/confirmation-summary.txt with historical evidence links (do not rerun the old confirmation), final clean commit, patch provenance, all parity logs, B=16 outcome, all attempted/accepted/rejected projection experiments, paired results including the final matched Mamba control, ranked profiler costs, exact B/R/S shortlist and fallback to B=8 or B=4, memory and predicted scaling limitations. Include the final code diff/commit IDs and environment in a new tracked benchmark report with CSV of all fresh unprofiled trials; do not alter the historical results. Verify the final clean implementation commit again. Commit the report and record the exact final HEAD in $LAB/candidate.sha (keep start.sha unchanged); push to the authorized branch after checking the remote has not advanced, using a normal fast-forward push. If the remote advanced, integrate without overwriting others and rerun affected checks. A missing patch, failed bitwise gate, unexplained OOM, absent Mamba control or unstable timing is a blocker to promotion, not permission to extrapolate. A genuine B=16 OOM or unsuccessful GEMM experiment is an acceptable documented rejection. **Promotion to eight H200s is authorized once this gate passes.** Release the single-GPU allocation, retain its evidence on persistent storage, and proceed to section 3 using the exact verified clean commit. If any required gate fails, stop at the last verified configuration, report the blocker and resolve it before promotion; documented rejections of optional B=16/GEMM experiments do not block the validated B=8 winner. No additional optimization sweep is required.
 
 ### 2C. Single-GPU helpers and verification
 
@@ -253,7 +253,7 @@ Use the raw JSON files to summarize three fresh B=8/B=16 trials and three SKA/Ma
 
 ## 3. Validate on one node with eight H200s
 
-Only when distributed testing is requested, start a fresh allocation and shell. Set `export GPU_COUNT=8 ONE_LAB=/absolute/path/to/the/single-GPU-LAB` and set `H200_ROOT` again. Rerun section 1 and the build block at the start of section 2. Skip 2A–2C. Compare environments and investigate version changes before timing.
+When the single-GPU exit gate passes, start a fresh allocation and shell on one node with eight H200s. Do not request a 64-GPU allocation. If unavailable, report the queue/capacity blocker and wait for the authorized eight-GPU allocation. Set `export GPU_COUNT=8 ONE_LAB=/absolute/path/to/the/single-GPU-LAB` and set `H200_ROOT` again. Rerun section 1 and the build block at the start of section 2. Skip 2A–2C. Compare environments and investigate version changes before timing.
 
 ```bash
 [[ $GPU_COUNT == 8 && -s "$ONE_LAB/decision.txt" ]]
@@ -264,7 +264,7 @@ cat "$ONE_LAB/decision.txt"
 OUT_DIR="$LAB/verify" bash scripts/check_chol_h200.sh verify
 ```
 
-Require successful `bitwise.log` and `ddp-bitwise.log` with no skipped GPU checks. Inspect `parity.log` and `ddp.log` for dense tolerance checks. Repeat the fixed controls below, then retest the single-GPU finalists with DDP. Only this stage measures communication and aggregate TPS.
+Require successful `bitwise.log` and `ddp-bitwise.log` with no skipped GPU checks. Inspect `parity.log` and `ddp.log` for dense tolerance checks. The earlier eight-GPU parity was for older source and the timing stopped in its first control: reuse documentation but not as proof for this commit. Repeat the fixed controls below if not already completed for this exact source/environment, then retest the single-GPU finalists with DDP. Only this stage measures communication and aggregate TPS. Prioritize the final selected shape and its B=8/B=4 fallback; do not rerun a broad sweep for marginal gains.
 
 
 Use unique result directories. Start at B=2/S=8/R=64 with T=2048 and global batch 256, giving 524,288 tokens/update and accumulation 32/B.
@@ -317,15 +317,18 @@ probe() {
         --chol-block-size "$s" "$@" 2>&1 | tee "$LAB/$label.log"
 }
 ddp=(--no-sync --gradient-as-bucket-view)
-probe b2-s8-nosync 2 64 8 --no-sync
-probe b2-s8-views 2 64 8 --gradient-as-bucket-view
-probe b2-s8-neither 2 64 8
-# For fresh runs, execute only the lines matching the shortlist from 2B; B=16 only if validated on one GPU.
-probe b2-s4 2 64 4 "${ddp[@]}"
-probe b2-s16 2 64 16 "${ddp[@]}"
-probe b4-s8 4 64 8 "${ddp[@]}"
+## Optional diagnostic controls: run only to explain regressions/ambiguity.
+# probe b2-s8-nosync 2 64 8 --no-sync
+# probe b2-s8-views 2 64 8 --gradient-as-bucket-view
+# probe b2-s8-neither 2 64 8
+# probe b2-s4 2 64 4 "${ddp[@]}"
+# probe b2-s16 2 64 16 "${ddp[@]}"
+# Screen a shortlist, not the entire grid. Start with B=8/S=8 if selected at 2B.
 probe b8-s8 8 64 8 "${ddp[@]}"
-probe b8-s16 8 64 16 "${ddp[@]}"
+# Smaller fallback, only if needed:
+# probe b4-s8 4 64 8 "${ddp[@]}"
+# probe b4-s16 4 64 16 "${ddp[@]}"
+# probe b8-s16 8 64 16 "${ddp[@]}"
 # Only if selected and parity-verified on one H200:
 # probe b16-s8 16 64 8 "${ddp[@]}"
 ```
@@ -356,6 +359,38 @@ git worktree add --detach "$shape" HEAD
 ```
 
 Check the diff and printed shapes. Only the test inputs, block size, DDP settings and labels should change. Keep this worktree for diagnostics only. The DDP checker exercises two microsteps. The throughput probe uses the full accumulation count.
+
+**Eight-GPU promotion gate.** In addition to the Cholesky-specific wrapper, adapt the committed full-model parity checker from 2A to eight ranks at the actual finalist B/R/S, global batch 256, accumulation 32/B, chosen no_sync/bucket-view flags, and identical per-rank input stream and initialization. Compare the unoptimized and optimized source at the same DDP shape for two complete updates: per-rank losses, accumulated gradients, gradient norms, parameters, optimizer moments and fallback counts; fail on any bit mismatch in the requested exact scope. Do not compare different batch shapes as if bitwise identical. Use separate worktrees/caches and the same environment; do not silently import the candidate into the control. If the unoptimized control OOMs at B=16, do not claim full-model parity or promote that shape until resolved; use a verified smaller finalist.
+
+For the final SKA configuration run at least three fresh 50-update trials (five warmups), alternating against an identically shaped prepatch control where it fits, and repeat the final shared-optimized Mamba-2 control at B=8 (and selected B if different and both fit). For Mamba use a matched JSON config from section 2C with no SKA branches, R=S=0, and the same DDP flags, world size and global batch. Keep the 1.5B SKA and Mamba parameter counts explicit. Measure slowest-rank update time, aggregate and per-GPU TPS, peak allocated/reserved and device memory on every rank, fallback counts and rank skew. Report scaling efficiency = aggregate eight-GPU TPS / (8 × measured same-shape single-GPU TPS). A memory OOM, missing parity, unexplained rank skew or nonfinite state blocks promotion; if the largest shape fails, use the verified smaller shape and repeat its checks. If speedup vanishes, use section 4 only to triage; do not spend days tuning or change the scientific settings to chase TPS.
+
+Example final matched B=8 timings on the accepted source (set DDP flags to the verified choice; do not run a shape that failed screening). If B=8 is genuinely infeasible under DDP, document it and run this matched comparison at the selected smaller shape instead. Use the same backbone JSON from section 2C and regenerate it from the final checkout if missing. Repeat at the selected B if different, only if both models fit and pass the required gates.
+
+```bash
+test -s "$ONE_LAB/mamba2.json"
+STEPS=50 WARMUP=5
+# Example verified flags, adjust both models together if required.
+ddp=(--no-sync --gradient-as-bucket-view)
+probe_mamba() {
+    local label=$1 b=$2
+    python -m torch.distributed.run --standalone --nproc_per_node=8 \
+        scripts/probe_pdbs.py --model_config "$ONE_LAB/mamba2.json" \
+        --seq 2048 --pdbs "$b" --effective-batch 256 --deterministic \
+        --warmup "$WARMUP" --steps "$STEPS" --readout-block-size 0 \
+        --chol-block-size 0 "${ddp[@]}" 2>&1 | tee "$LAB/$label.log"
+}
+for i in 1 2 3; do
+    if (( i == 2 )); then
+        probe_mamba "ddp-final-mamba-b8-$i" 8
+        probe "ddp-final-ska-b8-$i" 8 64 8 "${ddp[@]}"
+    else
+        probe "ddp-final-ska-b8-$i" 8 64 8 "${ddp[@]}"
+        probe_mamba "ddp-final-mamba-b8-$i" 8
+    fi
+done
+```
+
+Write `$LAB/ddp-decision.txt` with exact final commit, parity and timing log paths, medians, memory/headroom, Mamba comparison, reasons for choosing B/R/S/NS/BV, expected real-data throughput and any limitations. Require a stable winner with at least 10 GiB device-level headroom on each rank as a conservative pilot target; investigate smaller margins before proceeding. Save a compact tracked report/CSV on the authorized branch without rewriting historic results, and pin the actual verified implementation commit (a docs-only follow-up may be separate; do not train from unverified source changes). Only after reviewing every required gate, write the five verified values as one line `B R S NS BV` into `$LAB/ddp-winner.txt` and copy the exact checked-out HEAD to `$LAB/ddp-pass.sha`. These files are evidence of a reviewed pass, not placeholders to create if tests fail. Proceed to section 5 on the same eight-GPU node, or revalidate the exact environment and topology on the replacement node.
 
 ## 4. If gains disappear
 
@@ -397,10 +432,14 @@ probe v1-confirm 2 64 8 "${ddp[@]}"
 
 ## 5. Prepare the measured winner for one node
 
-From the selected clean checkout, override the eight-node YAML. Set `SHARD_DIR` to the matched shard with `meta.json`, `train.bin` and optional `weights.bin`. Replace B/R/S/NS/BV with the verified winner.
+From the selected clean checkout, override the eight-node YAML. Set `SHARD_DIR` to the actual matched 100B FineWeb shard with `meta.json`, `train.bin` and optional `weights.bin`. Use the eight-GPU winner from the reviewed gate; do not silently use the default B=2 or the one-GPU winner.
 
 ```bash
-export B=2 R=64 S=8 NS=1 BV=1
+[[ $GPU_COUNT == 8 && -s "$LAB/ddp-decision.txt" && -s "$LAB/ddp-winner.txt" ]]
+test "$(git rev-parse HEAD)" = "$(cat "$LAB/ddp-pass.sha")"
+read -r B R S NS BV < "$LAB/ddp-winner.txt"
+[[ $B =~ ^(2|4|8|16)$ && $R == 64 && $S =~ ^(4|8|16)$ && $NS =~ ^[01]$ && $BV =~ ^[01]$ ]]
+export B R S NS BV
 : "${SHARD_DIR:?Set SHARD_DIR to the matched 100B shard}"
 export SHARD_DIR
 test -z "$(git status --porcelain)"
@@ -446,29 +485,77 @@ print(shlex.join(LocalLauncher().build_command(cfg, out)))
 (root / "pilot.yaml").write_text(yaml.safe_dump({
     "extends": "run.yaml", "name": cfg.name + "-pilot", "optim": {"max_steps": 60}
 }))
+pilot = resolve_run_spec(root / "pilot.yaml")
+assert (pilot.optim.max_steps, pilot.optim.warmup_steps, pilot.optim.effective_batch) == (60, cfg.optim.warmup_steps, 256)
+(root / "pilot-run-dir").write_text(str(run_dir_path(root / "pilot", pilot)))
+print(shlex.join(LocalLauncher().build_command(pilot, run_dir_path(root / "pilot", pilot))))
 PY
 python -m experimentation.run "$JOB/run.yaml" --launcher local --run_root "$JOB/dry" --dry_run
+python -m experimentation.run "$JOB/pilot.yaml" --launcher local --run_root "$JOB/pilot-dry" --dry_run
 ```
 
 Check `plan.txt` and the materialized model config for eight ranks, the actual B/R/S and DDP choices, accumulation 16 for B=2, 8 for B=4, 4 for B=8 or 2 for B=16, BF16 training, FP32 SKA, rank 32, K=1, ridge 0.008 and seed 42. Dry runs write files, so keep their root separate. The local launcher starts torchrun itself. Invoke it once from the allocated node.
 
-## 6. Run only the requested training phase
+## 6. Mandatory short real-data pilot, then gated fresh 100B-token run
 
-First confirm real shard throughput in a separate pilot when training is in scope. Check disk space for optimizer state, rolling checkpoints and final weights. The pilot stays within warmup and saves every 20 steps. Compare repeatable windows between saves. Require finite loss, working checkpoints, reasonable memory headroom and stable fallback counters. Do not resume the pilot into the full schedule.
+### 6A. Real-data pilot (60 optimizer updates)
+
+Run the pilot on the same eight H200s with the actual selected build, shard, seed, model, optimizer, B/R/S, DDP options, data workers and global batch. It processes 60 × 524,288 = 31,457,280 tokens, or about four minutes of pure training at 125k aggregate TPS; allow extra time for initialization, filesystem, three checkpoint writes and evaluation. The 60-update cap changes the run identity; retain the 3,815-step warmup and original learning rate/schedule configuration. The launcher derives checkpoint cadence of 20 steps for the pilot. It is a throughput, numerical-health and I/O smoke test, not evidence of convergence or full-LR stability.
+
+Before launching verify actual available disk space for two retained step checkpoints, rolling optimizer/RNG state, atomic save temporary space, final weights and the full-run output. Use durable storage for logs/checkpoints; check the allocation wall time and preemption policy. Do not start if the real shard, tokenizer, weights file (if present), checkpoint destination or authorized allocation is missing. Record GPU topology, available disk/storage, resolved pilot and production specs, source SHA and environment.
 
 ```bash
+test "$(git rev-parse HEAD)" = "$(cat "$JOB/commit")"
+test "$(git rev-parse HEAD)" = "$(cat "$LAB/ddp-pass.sha")"
+test -z "$(git status --porcelain)"
+test ! -e "$JOB/pilot"
+df -h "$JOB" "$SHARD_DIR" | tee "$JOB/pilot-disk.txt"
+nvidia-smi --query-gpu=timestamp,index,memory.used,memory.total,utilization.gpu,power.draw \
+    --format=csv -l 2 > "$JOB/pilot-gpus.csv" &
+monitor_pid=$!
+rc=0
+date -u +%FT%TZ > "$JOB/pilot-start.txt"
 python -m experimentation.run "$JOB/pilot.yaml" --launcher local --run_root "$JOB/pilot" \
-    2>&1 | tee "$JOB/pilot.log"
+    2>&1 | tee "$JOB/pilot.log" \
+    | awk '{print strftime("%Y-%m-%dT%H:%M:%S"), $0; fflush()}' \
+    | tee "$JOB/pilot-timestamps.log" || rc=$?
+kill "$monitor_pid" 2>/dev/null || true
+wait "$monitor_pid" 2>/dev/null || true
+date -u +%FT%TZ > "$JOB/pilot-end.txt"
+test "$rc" -eq 0
+pilot_dir=$(cat "$JOB/pilot-run-dir")
+test -s "$pilot_dir/final/model.pt"
+test -s "$pilot_dir/final/meta.pt"
+test -s "$pilot_dir/resume.pt"
+test -s "$pilot_dir/step_60/model.pt"
 ```
 
-For a fresh 100B run, use the same selected build and spec. The exclusive directory creation prevents accidentally auto-resuming an earlier run.
+Read every loss/progress line and SKA fallback window; require all eight ranks finish 60 updates, correct global token/sequence count, finite losses and available gradient/parameter diagnostics, no NaN/Inf, OOM, NCCL errors, repeated recovery, unexpected fallback spike or stalled progress. Zero synthetic fallback need not imply zero real-data fallback: record actual block/layer-call counts, explain any fallback and verify correctness/repair on representative cases before promoting. Check model/optimizer/RNG checkpoint integrity (including saved step 60 and matching step directory; load on CPU if memory permits, not onto the training GPUs). Validate that checkpoint and loss/step metadata refer to the intended commit and spec. If exact resume has not been exercised on this final build and eight-rank setup, perform a separate bounded resume smoke test with a supported checkpoint/interrupt mechanism in a separate pilot directory, keeping the same pilot spec and eight ranks; verify step/sample advance and parity against uninterrupted pilot where feasible. Do not attempt to resume a completed final pilot, alter its max_steps to resume it, or resume pilot weights into production.
+
+Compute both sustained real-data aggregate TPS in repeatable windows after startup (include/exclude save periods explicitly) and end-to-end pilot TPS including checkpoint and evaluation time (31,457,280 / total wall seconds). Use timestamped progress, actual completed updates, and slowest-rank/whole-job wall time, not the final cumulative per-rank TPS alone. Report synthetic vs real-data TPS and rank memory/headroom. If sustained real-data TPS falls below 80% of the verified synthetic result, diagnose dataloader, storage, synchronization and logging overhead, or document an independently justified stable I/O limitation before proceeding. Treat the 80% threshold as a diagnostic, not a numerical correctness test. Require stable loss and fallback rates, working checkpoints, adequate worst-rank memory (target at least 10 GiB free), sufficient persistent storage, and a credible production wall-time/GPU-hour estimate. A short warmup pilot cannot certify convergence or stability at the final learning rate.
+
+Write $JOB/pilot-decision.txt with exact commit/config, log paths, completed updates/tokens, observed losses/diagnostics, fallback counts, per-rank peak memory, minimum headroom, save timings, checkpoint/resume-smoke result, measured real-data TPS, estimated full-run duration and GPU-hours, and explicit PASS/FAIL reasons. A failed pilot stops production; resolve the failure, rerun any affected numerical/DDP tests, and repeat the pilot with a new JOB directory. Do not change hyperparameters/precision/data or silently relax gates. Once the pilot passes all required checks, record SHA of the exact clean verified source in $JOB/pilot-pass.sha and a hash of the production run.yaml in $JOB/pilot-pass-spec.sha256 (run sha256sum "$JOB/run.yaml" > "$JOB/pilot-pass-spec.sha256" from the same persistent path). Never create approval artifacts merely because a process exited zero.
+
+### 6B. Start the fresh matched 100B run after pilot PASS
+
+The staged run is authorized to proceed after the single-GPU, eight-GPU and real-data gates pass. No additional optimization round or separate confirmation is needed for the already authorized training allocation; if GPU-hours, wall time, price/budget or preemption policy are not covered by that allocation, stop and obtain the missing authorization instead of booking new capacity. Confirm enough remaining wall time or an approved resume plan and durable checkpoint destination; production's default 2,000-update saves can lose substantial work on preemption, so check the scheduler's supported checkpoint signal and remaining quota before launching. Report the pass and production ETA to the owner before launch.
+
+Start from seed 42 with the unchanged production spec, NOT the pilot checkpoint. The production spec still runs 190,734 optimizer updates, global batch 256, context 2,048, and the original 3,815-step warmup and cosine schedule. Keep the verified B/R/S and DDP options. Verify the recorded source SHA and config hash; the exclusive directory creation prevents accidentally auto-resuming an earlier run.
 
 ```bash
+[[ $GPU_COUNT == 8 && -s "$JOB/pilot-decision.txt" ]]
+test "$(git rev-parse HEAD)" = "$(cat "$JOB/commit")"
+test "$(git rev-parse HEAD)" = "$(cat "$LAB/ddp-pass.sha")"
+test "$(git rev-parse HEAD)" = "$(cat "$JOB/pilot-pass.sha")"
+sha256sum -c "$JOB/pilot-pass-spec.sha256"
+test -z "$(git status --porcelain)"
 mkdir "$JOB/train"
 python -m experimentation.run "$JOB/run.yaml" --launcher local --run_root "$JOB/train" \
     2>&1 | tee "$JOB/train.log"
 test -s "$(cat "$JOB/run-dir")/final/model.pt"
 ```
+
+During production monitor loss, fallback counts, memory, progress and checkpoint integrity; check early warmup and again as the schedule approaches the full learning rate. Stop safely for numerical failure and retain diagnostics rather than continuing a broken run or changing the scientific configuration.
 
 After an interruption, restore the original `JOB` path and environment, then use the following **instead of** the fresh launch. Confirm no worker is still writing, the shard and spec are unchanged, and the step in `resume.pt` has its matching `step_N/model.pt`. Keep the same eight ranks. Never migrate a 64-rank checkpoint into this run or use `--force` to resolve a collision.
 
