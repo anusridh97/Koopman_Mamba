@@ -204,12 +204,8 @@ class KoopmanLM(nn.Module):
                     ignore_index=-100,
                 )
             else:
-                ce = nn.functional.cross_entropy(
-                    logits.view(-1, logits.size(-1)),
-                    labels.view(-1),
-                    ignore_index=-100,
-                    reduction='none',
-                ).view_as(labels)
+                from .row_loss import token_loss
+                ce = token_loss(logits.view(-1, logits.size(-1)), labels.view(-1)).view_as(labels)
                 w = loss_weights.to(ce.dtype)
                 valid = (labels != -100).to(ce.dtype)
                 w = w * valid
