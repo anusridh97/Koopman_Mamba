@@ -21,6 +21,13 @@ class Mamba2Block(nn.Module):
             expand=cfg.mamba_expand,
             **extra,
         )
+        proj = self.mamba.in_proj
+        if (isinstance(proj, nn.Linear) and proj.bias is None
+                and proj.weight.shape == (6061, 1440)):
+            from .aligned import AlignedLinear
+            aligned = AlignedLinear(1440, 6061, bias=False, device="meta")
+            aligned.weight = proj.weight
+            self.mamba.in_proj = aligned
         self._ablate = False
 
     def forward(self, x):
