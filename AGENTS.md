@@ -1,3 +1,39 @@
+# Current task — offline SKA diagnostics at 30B tokens
+
+Run only this section for the active matched 1.5B run `d2c55a72`, seed 42. **Leave training running.** The existing training instructions below are for a separate task. Do not run the trainer, resume, pause, signal workers, edit the live checkout, reuse its allocation, or change its saved state. Do not use a training split as a substitute for validation.
+
+## One submission
+
+Use a separate checkout of `anusridh97/matched-100b-exact-efficiency` at the pushed evaluation commit. From a Slurm submit host outside any training allocation, activate the same CUDA/PyTorch, Mamba, Triton, Ninja and host compiler environment as the run. Submit from the checkout root. The job requests one GPU, four CPUs, 64 GiB host RAM and two hours. Use an H100 or H200 with a separate scheduler allocation. Set site-specific `SBATCH_ACCOUNT`, `SBATCH_PARTITION`, `SBATCH_QOS` and GPU constraints as needed. The Slurm defaults in the script are requests, not measured runtime.
+
+Supply absolute paths on storage shared by the submit and compute nodes.
+
+- `CKPT` is the **completed** `step_N` directory from this run containing `model.pt` and `meta.pt`. Choose the available save closest to 30B tokens. Step 57,500 was the health report endpoint and may have no save. Step 58,000 is 30.41B tokens and 56,000 is 29.36B. Use an archived copy if pruning has removed the relevant step. Never point at a step being written, a rolling resume file or a different run.
+- `VAL` is a verified disjoint packed validation directory with the training tokenizer, `meta.json`, `train.bin` (the dataset's filename even for validation), and optional `weights.bin`. Default scoring needs at least 65 × 2,048 tokens for the dataset's length convention. Check source provenance. Path checks alone cannot prove independence.
+- `OUT` must be a **new** persistent directory outside training, the checkpoint tree and data. Reserve at least 10 GiB for the copied weights, frozen code and reports. The submitter reads the weights once and retains the copy for reproducibility.
+
+```bash
+python -B -m scripts.ska30b --submit \
+  --checkpoint "${CKPT:?completed step directory}" \
+  --heldout "${VAL:?disjoint packed validation shard}" \
+  --output "${OUT:?new evaluation directory}"
+```
+
+Append `--train-dir "$TRAIN_SHARD"` when the training shard path is known. It checks for aliased shards, tokenizer mismatch and shared FineWeb source files. Only the validation data supplies model inputs. The command freezes just the two checkpoint files and the committed source **before** queuing, then prints one job ID. Changes in the working tree are excluded. No optimizer state or training code is launched. Use `$OUT/job.txt`, `$OUT/submission.json` and `$OUT/eval-<jobid>.log` to track the job. Keep the same Python environment available on the compute node. The worker uses private kernel caches and refuses distributed execution, multiple visible GPUs and other compute processes on its GPU. If Slurm is unavailable, on a separately reserved idle GPU use the same command without `--submit` on a frozen snapshot. In that mode results go directly to `$OUT`.
+
+## What to read and report
+
+Require a successful job and `$OUT/results/complete.json`. Start with `report.md` and `summary.json` there. Verify the checkpoint step, training code ID (the health report cites `b338d2d`), evaluator commit, config hash, and validation digest in `manifest.json`. Report any difference from the archived source. The loader validates the embedded configuration, step, 29–31B window at 524,288 tokens per update and strict model state. It cannot verify run membership from weights alone.
+
+1. Compare all seven cases on the same 64 fixed sequences at T=2,048, B=1, BF16 backbone and FP32 SKA. For layers 37, 40 and both, set fixed γ from 1.05 to 1.0 or disable that SKA branch while retaining Mamba. Positive paired Δ cross-entropy means the intervention hurt. Report token-weighted loss, Δ and descriptive paired sequence-bootstrap intervals. Inspect `losses.jsonl` for heterogeneity. The final uninstrumented first-example replay must agree within 1e-5 nats and have identical fallback counts.
+2. Across all ten SKA layers, compare the 12-step power estimate with direct eigenvalues on the same chunk operators. Compare these with FP64 per-token exclusive-prefix reconstructions at matched boundaries and chunk ends. Inspect raw and γ-scaled radii, singular values and minimum eigenvalue/ridge. At K=1, radius above one alone does not prove recurrence instability. These are sampled mathematical diagnostics, not a bitwise CUDA replay.
+3. Trace β, whitening, operator, inverse whitening, value readout, output projection, per-channel LayerScale, residual-to-stream ratio and dominant-channel energy. Look for concentrated gains in 37 and 40 relative to earlier layers. Treat correlations as hypotheses. `layers.jsonl` includes per-head summaries, individual sampled positions and guard windows.
+4. Report factor failures, inverse-trace guard only, trace-product guard only and both guards by layer. Counts cover every post-warm block on each probed sequence and must reconcile with the live kernel counters. Compare with the historical 80% carefully because these are held-out inputs. All production repairs stay enabled.
+
+Defaults probe eight evenly spaced baseline sequences, four nonempty-history chunks each, at the start and last token of each sampled chunk. Increase `--sequences`, `--probes` or `--chunks` for a larger paired sample. If a check fails, preserve logs and rerun only the independent evaluation in a fresh directory after diagnosis. Never relax numerical guards or change training based on this run. CPU regression tests are available via `OMP_NUM_THREADS=1 python -m pytest -q code-tests/test_ska30b_*.py`.
+
+---
+
 # Matched 1.5B SKA training on one H200, then eight
 
 Use this procedure for the matched 100B experiment. Optimize **sustained aggregate training tokens/s** subject to the requested numerical contract. An estimate, CPU replay or successful compilation cannot establish GPU parity or a speedup. This task authorizes the staged path below: one-H200 tests, eight-H200 validation, a short real-data pilot, then the fresh matched 100B-token run only if every gate passes. Do not skip gates or start an unverified run.
