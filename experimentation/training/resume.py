@@ -71,7 +71,8 @@ def resume_indices(dataset_len: int, seed: int, epoch: int, samples_consumed: in
 
 
 def save_resume_state(path, *, step: int, epoch: int, samples_consumed: int,
-                       optimizer, scheduler, extra: Optional[Dict[str, Any]] = None) -> None:
+                       optimizer, scheduler, extra: Optional[Dict[str, Any]] = None,
+                       durable: bool = False) -> None:
     """Write the rolling resume.pt (§5.3): optimizer + scheduler + RNG + epoch
     + samples-consumed, atomically (temp file + os.replace) so a kill
     mid-write cannot corrupt it. Deliberately excludes model weights -- those
@@ -93,15 +94,15 @@ def save_resume_state(path, *, step: int, epoch: int, samples_consumed: int,
     }
     if extra:
         state.update(extra)
-    atomic_torch_save(path, state)
+    atomic_torch_save(path, state, durable=durable)
 
 
-def load_resume_state(path) -> Dict[str, Any]:
+def load_resume_state(path, *, mmap: bool = False) -> Dict[str, Any]:
     """resume.pt holds RNG state (numpy/python tuples, not just tensors), so
     weights_only=False -- same reasoning as mqar_finetune.py's meta.pt load."""
     import torch
 
-    return torch.load(path, map_location="cpu", weights_only=False)
+    return torch.load(path, map_location="cpu", weights_only=False, mmap=mmap)
 
 
 def apply_resume_state(state: Dict[str, Any], *, optimizer, scheduler,

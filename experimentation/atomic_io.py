@@ -20,7 +20,16 @@ from pathlib import Path
 from typing import Any, Dict
 
 __all__ = ["atomic_write_text", "atomic_write_json", "atomic_write_bytes",
-           "atomic_torch_save"]
+           "atomic_torch_save", "fsync_path"]
+
+
+def fsync_path(path) -> None:
+    """Flush a file or directory on POSIX storage. Propagate writeback errors."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def atomic_write_text(path, text: str) -> None:
@@ -60,17 +69,25 @@ def atomic_write_bytes(path, data: bytes) -> None:
         raise
 
 
-def atomic_torch_save(path, obj: Any) -> None:
+def atomic_torch_save(path, obj: Any, *, durable: bool = False) -> None:
     """Binary counterpart of atomic_write_text: temp file + os.replace, so a
     kill mid-write (a preemption, e.g.) cannot leave a truncated resume.pt.
-    torch is imported lazily so this module keeps working without it."""
+    For spot recovery also flush bytes before publication and persist the
+    rename before the caller prunes older checkpoints."""
     import torch
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / (path.name + f".tmp{os.getpid()}")
+    # The spot service has a single rank-zero writer. Reuse its staging
+    # path after a hard kill so interrupted multi-GB saves cannot accumulate.
+    suffix = ".tmp-spot" if durable else f".tmp{os.getpid()}"
+    tmp = path.parent / (path.name + suffix)
     try:
         torch.save(obj, tmp)
+        if durable:
+            fsync_path(tmp)
         os.replace(tmp, path)
+        if durable:
+            fsync_path(path.parent)
     except BaseException:
         if tmp.exists():
             tmp.unlink()

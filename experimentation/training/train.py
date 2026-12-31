@@ -30,6 +30,7 @@ from torch.utils.data import Dataset
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 from koopman_lm.config import build_config, config_hash, CONFIG_FACTORIES
+from experimentation.atomic_io import fsync_path
 from experimentation.training.repro import seed_everything, enable_determinism
 from experimentation.training.optim import param_groups as _param_groups
 from experimentation.training.amp import amp_for
@@ -59,12 +60,40 @@ class PreemptionFlag:
 
     def __init__(self):
         self._flag = False
+        self._stop_file = None
+        self._vote = None
+
+    def enable_spot(self, *, stop_file=None, ddp_device=None):
+        """Only rank zero polls the watchdog. Any rank may receive SIGUSR1."""
+        self._stop_file = stop_file
+        if ddp_device is not None:
+            self._vote = torch.empty((), device=ddp_device, dtype=torch.int32)
 
     def set(self):
         self._flag = True
 
     def is_set(self) -> bool:
-        return self._flag
+        stop = self._flag or (self._stop_file is not None and os.path.exists(self._stop_file))
+        if self._vote is None:
+            return stop
+        # Exactly once per completed optimizer update, never per microbatch.
+        # All workers must leave on the SAME step, even during staggered notice.
+        self._vote.fill_(int(stop))
+        torch.distributed.all_reduce(self._vote, op=torch.distributed.ReduceOp.MAX)
+        return bool(self._vote.item())
+
+
+def spot_settings():
+    """Deployment policy, independent of the experiment's scientific identity."""
+    interval = os.environ.get("KOOPMAN_SPOT_SAVE_SECONDS")
+    stop_file = os.environ.get("KOOPMAN_SPOT_STOP_FILE")
+    if interval is None and stop_file is None:
+        return None, None
+    if not interval or not interval.isdecimal() or int(interval) <= 0:
+        raise ValueError("KOOPMAN_SPOT_SAVE_SECONDS must be a positive integer")
+    if stop_file is not None and not os.path.isabs(stop_file):
+        raise ValueError("KOOPMAN_SPOT_STOP_FILE must be absolute")
+    return int(interval), stop_file
 
 
 #: How many step_<N>/ archival checkpoints a run retains. Retention used to be
@@ -75,8 +104,9 @@ class PreemptionFlag:
 KEEP_CHECKPOINTS = 2
 
 
-def prune_step_checkpoints(output_dir, keep: int = KEEP_CHECKPOINTS) -> list:
-    """Delete all but the newest `keep` step_<N>/ dirs; return what was removed.
+def prune_step_checkpoints(output_dir, keep: int = KEEP_CHECKPOINTS, *,
+                           current_step=None) -> list:
+    """Keep newest step_<N>/ dirs, preferring steps at or below current_step.
 
     Module level rather than a closure because it calls rmtree, and a
     destructive operation should be unit-testable without a GPU or a trainer.
@@ -98,7 +128,11 @@ def prune_step_checkpoints(output_dir, keep: int = KEEP_CHECKPOINTS) -> list:
         if re.fullmatch(r"step_\d+", name):
             steps.append((int(name[5:]), name))
     removed = []
-    for _, name in sorted(steps, reverse=True)[keep:]:
+    # Successive interruptions can leave incomplete directories ahead of our
+    # wall-clock save. Keep the committed step and its predecessor first.
+    steps.sort(key=lambda pair: (current_step is None or pair[0] <= current_step, pair),
+               reverse=True)
+    for _, name in steps[keep:]:
         shutil.rmtree(os.path.join(output_dir, name), ignore_errors=True)
         removed.append(name)
     return removed
@@ -258,6 +292,7 @@ def train(args):
     # (no raw signal death) -- not "the process is killed outright."
     preempt_flag = PreemptionFlag()
     install_sigusr1_handler(preempt_flag)
+    spot_seconds, stop_file = spot_settings()
     if is_main:
         print("  SIGUSR1 handler installed", flush=True)
 
@@ -267,6 +302,11 @@ def train(args):
         device = torch.device(f"cuda:{local_rank}")
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if spot_seconds:
+        preempt_flag.enable_spot(stop_file=stop_file if is_main else None,
+                                 ddp_device=device if is_ddp else None)
+        if is_main:
+            print(f"  Spot checkpoint interval: {spot_seconds}s", flush=True)
     # deterministic seeding (per-rank offset so DDP replicas differ but are
     # reproducible). GLOBAL rank: with local_rank, node 0 rank 0 and node 1
     # rank 0 drew the identical stream.
@@ -410,6 +450,7 @@ def train(args):
     # function -- see the comment there.)
     start_step, start_epoch, start_samples_consumed = 0, 0, 0
     start_epoch_start_step = 0
+    log_window = None
     # Promote --resume_if_available to --resume once, here, so exactly one code
     # path below reads resume state. Announced loudly because "did this job
     # continue or restart?" is the first question to ask of a requeued run, and
@@ -427,7 +468,9 @@ def train(args):
         resume_path = os.path.join(args.output_dir, "resume.pt")
         if not os.path.exists(resume_path):
             raise SystemExit(f"--resume given but no resume.pt at {resume_path}")
-        resume_state = load_resume_state(resume_path)
+        # On a spot restart all local ranks can share the same file-backed
+        # pages while restoring instead of allocating a CPU copy per rank.
+        resume_state = load_resume_state(resume_path, mmap=bool(spot_seconds))
         ckpt_dir = os.path.join(args.output_dir, f"step_{resume_state['step']}")
         model_path = os.path.join(ckpt_dir, "model.pt")
         if not os.path.exists(model_path):
@@ -436,7 +479,8 @@ def train(args):
                 f"is missing -- archival checkpoint and resume.pt must be "
                 f"written together")
         raw_model.load_state_dict(
-            torch.load(model_path, map_location="cpu", weights_only=True))
+            torch.load(model_path, map_location="cpu", weights_only=True,
+                       mmap=bool(spot_seconds)))
         start_step, start_epoch, start_samples_consumed = apply_resume_state(
             resume_state, optimizer=optimizer, scheduler=scheduler)
         # §6.5: the step the interrupted epoch BEGAN at, so a seq_len curriculum
@@ -446,13 +490,17 @@ def train(args):
         # case that can produce such a file (no seq_len schedule, where the value
         # is unused anyway).
         start_epoch_start_step = resume_state.get("epoch_start_step", start_step)
+        log_window = resume_state.get("log_window")
+        # Release the CPU copy of Adam's moments on every rank after restore.
+        del resume_state
         if is_main:
             print(f"  Resumed from {ckpt_dir} at step {start_step}, "
                   f"epoch {start_epoch}, samples_consumed {start_samples_consumed}")
 
     def _save_all(step, epoch, samples_consumed, log_window=None,
                   epoch_start_step=0, dirname=None):
-        _save_checkpoint(raw_model, cfg, tokenizer, step, args, dirname=dirname)
+        _save_checkpoint(raw_model, cfg, tokenizer, step, args, dirname=dirname,
+                         durable=bool(spot_seconds))
         resume_path = os.path.join(args.output_dir, "resume.pt")
         # The logging window travels with the resume state, and is PASSED IN
         # because the loop owns those counters -- reading them from an enclosing
@@ -472,6 +520,7 @@ def train(args):
         save_resume_state(resume_path, step=step, epoch=epoch,
                            samples_consumed=samples_consumed,
                            optimizer=optimizer, scheduler=scheduler,
+                           durable=bool(spot_seconds),
                            # Schedules themselves need nothing checkpointed --
                            # they are pure functions of global step (§6.2). The
                            # one exception is which step the current epoch began
@@ -480,7 +529,7 @@ def train(args):
                            extra={"log_window": dict(log_window or {}),
                                   "epoch_start_step": int(epoch_start_step)})
         # Last, so a crash anywhere above leaves MORE history, not less.
-        prune_step_checkpoints(args.output_dir)
+        prune_step_checkpoints(args.output_dir, current_step=step if spot_seconds else None)
 
     model.train()
     # step/micro_step/running_loss/loss_count/tokens_seen are the LOOP's
@@ -499,7 +548,7 @@ def train(args):
         autocast_ctx=autocast_ctx, _save_all=_save_all,
         start_step=start_step, start_epoch=start_epoch,
         start_samples_consumed=start_samples_consumed,
-        log_window=(resume_state.get("log_window") if args.resume else None),
+        log_window=log_window, spot_save_seconds=spot_seconds,
         applier=applier, start_epoch_start_step=start_epoch_start_step,
         is_main=is_main, is_ddp=is_ddp, world_size=world_size,
         local_rank=local_rank, global_rank=global_rank,
@@ -514,7 +563,15 @@ def train(args):
         return
 
     if is_main:
-        _save_checkpoint(raw_model, cfg, tokenizer, step, args, dirname="final")
+        # The spot supervisor treats final/ as terminal. A power loss while
+        # writing its contents must leave that directory absent on restart.
+        dirname = ".spot-final.pending" if spot_seconds else "final"
+        _save_checkpoint(raw_model, cfg, tokenizer, step, args, dirname=dirname,
+                         durable=bool(spot_seconds))
+        if spot_seconds:
+            os.replace(os.path.join(args.output_dir, dirname),
+                       os.path.join(args.output_dir, "final"))
+            fsync_path(args.output_dir)
         print(f"\nDone in {(time.time()-t_start)/3600:.1f}h, {tokens_seen/1e9:.2f}B tokens")
         if args.eval_on_final:
             _write_final_quick_eval(raw_model, cfg, args, device)
@@ -606,7 +663,7 @@ def checkpoint_meta(cfg, step, model_type, model_size):
     }
 
 
-def _save_checkpoint(model, cfg, tokenizer, step, args, dirname=None):
+def _save_checkpoint(model, cfg, tokenizer, step, args, dirname=None, *, durable=False):
     dirname = dirname or f"step_{step}"
     ckpt_dir = os.path.join(args.output_dir, dirname)
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -614,6 +671,15 @@ def _save_checkpoint(model, cfg, tokenizer, step, args, dirname=None):
     torch.save(checkpoint_meta(cfg, step, args.model_type, args.model_size),
                os.path.join(ckpt_dir, "meta.pt"))
     tokenizer.save_pretrained(ckpt_dir)
+    if durable:
+        # Persist the weights, metadata and directory entries before the
+        # rolling resume file (or the final directory rename) refers to them.
+        with os.scandir(ckpt_dir) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False):
+                    fsync_path(entry.path)
+        fsync_path(ckpt_dir)
+        fsync_path(args.output_dir)
     print(f"  Saved checkpoint to {ckpt_dir}  (cfg_hash={config_hash(cfg)[:8]})")
 
 

@@ -34,6 +34,18 @@ Defaults probe eight evenly spaced baseline sequences, four nonempty-history chu
 
 ---
 
+# Standalone Nebius spot recovery for an existing training job
+
+For a recovery setup request only, follow [docs/spot.md](docs/spot.md) from a separate checkout of this branch. The offline evaluation above does not require a recovery service. Keep the training checkout pinned. Run the read-only check first, with the existing environment and a trusted completed checkpoint.
+
+```bash
+python scripts/spot_worker.py check "${JOB:?original matched job directory}"
+```
+
+On an active VM, `python scripts/spot_worker.py install "$JOB"` observes this boot and enables strict resume for later boots. Use `--resume-now` only for an interrupted job on an idle machine. Never combine this with a manual restart. The installer prints the check for a separate always-on controller. After a successful check, append `--apply --hours 24` for a 24-hour restart window within the approved allocation. Add `--stop-on-complete` only on a dedicated VM. Cancel the watcher before intentionally stopping the VM. Never change live power or install services as part of an offline evaluation.
+
+---
+
 # Matched 1.5B SKA training on one H200, then eight
 
 Use this procedure for the matched 100B experiment. Optimize **sustained aggregate training tokens/s** subject to the requested numerical contract. An estimate, CPU replay or successful compilation cannot establish GPU parity or a speedup. This task authorizes the staged path below: one-H200 tests, eight-H200 validation, a short real-data pilot, then the fresh matched 100B-token run only if every gate passes. Do not skip gates or start an unverified run.

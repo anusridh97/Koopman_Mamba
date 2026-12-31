@@ -101,6 +101,7 @@ def run_training_loop(
     monitor: Any = None,
     grad_monitor: Any = None,
     preempt_flag: Any = None,
+    spot_save_seconds: Optional[int] = None,
     t_start: Optional[float] = None,
     applier: Any = None,
     start_epoch_start_step: int = 0,
@@ -167,6 +168,7 @@ def run_training_loop(
 
     epoch = start_epoch
     preempted = False
+    next_save = time.monotonic() + spot_save_seconds if is_main and spot_save_seconds else None
     while step < args.max_steps:
         if hasattr(train_ds, 'set_epoch'): train_ds.set_epoch(epoch)
         # §5.2's explicit index arithmetic (no implicit shuffle=True) and the
@@ -351,28 +353,26 @@ def run_training_loop(
                             import wandb
                             wandb.log(gflow, step=step)
 
-                scheduled_save = is_main and step > 0 and step % args.save_steps == 0
+                scheduled_save = is_main and (
+                    step % args.save_steps == 0
+                    or (next_save is not None and time.monotonic() >= next_save))
                 if scheduled_save:
                     _save_all(step, epoch, samples_consumed, checkpoint_window(),
                               epoch_start_step)
+                    # Include conventional step saves in the cadence. A slow
+                    # filesystem should not trigger a second save immediately.
+                    if next_save is not None:
+                        next_save = time.monotonic() + spot_save_seconds
                 if preempt_flag is not None and preempt_flag.is_set():
-                    # EVERY rank must leave the loop, not just the main one.
-                    # The agent delivers SIGUSR1 to all workers, so all of them
-                    # have the flag set -- but gating the `break` on is_main
-                    # left ranks 1..N-1 running into the next allreduce, where
-                    # they blocked forever waiting for a rank 0 that had already
-                    # stopped. torchrun then SIGKILLed them after its 30s
-                    # shutdown timeout and the job was recorded FAILED (15:0)
-                    # even though resume.pt had been written correctly.
-                    # Observed in the 2-node resume smoke at step 61.
-                    #
-                    # Only rank 0 writes; the rest just exit. No collective runs
-                    # inside _save_all, so the others leaving first is safe.
+                    # Every rank exits, only rank zero writes. Spot mode
+                    # coordinates this decision across ranks in is_set().
                     if is_main:
                         if not scheduled_save:
                             _save_all(step, epoch, samples_consumed, checkpoint_window(),
                                       epoch_start_step)
-                        print(f"  SIGUSR1 received -- wrote resume.pt at step {step}, exiting cleanly")
+                        notice = "Spot stop requested" if spot_save_seconds else "SIGUSR1 received"
+                        print(f"  {notice} -- wrote resume.pt at step {step}, exiting cleanly",
+                              flush=True)
                     preempted = True
                     break
         if preempted:
