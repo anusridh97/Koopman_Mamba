@@ -207,4 +207,6 @@ def dispatch(study, jobs, launch):
             f"{tokens / seconds:,.0f} input tokens/s across the host -> {phase}",
             flush=True,
         )
+        if hasattr(study, "update_pace"):
+            study.update_pace()
     return results

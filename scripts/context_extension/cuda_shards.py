@@ -1,4 +1,4 @@
-"""Single-host, batch-one CUDA evaluation. The parent process never initializes CUDA.
+"""Single-host CUDA evaluation with optional guarded, equal-length batches. The parent process never initializes CUDA.
 
 Keep each document pair together on a single device. Each lane handles its share
 of every checkpoint. One fresh subprocess per kind and lane isolates Mamba imports,
@@ -63,7 +63,46 @@ def launch_phase(study, pending, phase, launch):
 
 
 def performance(receipts):
-    return dict(peak_allocated_bytes_per_gpu=max(r["peak_allocated_bytes"] for r in receipts))
+    counters = (
+        "probe_audit_tokens",
+        "probe_mismatches",
+        "probe_oom_count",
+        "probe_single_tokens",
+        "probe_batched_tokens",
+        "probe_batches",
+        "validation_oom_count",
+        "validation_mismatch_count",
+        "validation_audit_tokens",
+        "validation_batched_tokens",
+        "validation_single_tokens",
+        "ska_reference_calls",
+        "ska_optimized_calls",
+        "ska_parity_checks",
+        "ska_parity_fallbacks",
+    )
+    # These rates isolate work on each architecture. Summed worker time
+    # includes concurrent lanes and cannot be used as phase wall time.
+    profile = {}
+    for r in receipts:
+        for length, row in r.get("optimization", {}).get("lengths", {}).items():
+            group = profile.setdefault(r["job"]["kind"], {}).setdefault(
+                length, dict(input_tokens=0, worker_seconds=0.0)
+            )
+            group["input_tokens"] += row["input_tokens"]
+            group["worker_seconds"] += row["seconds"]
+    for model in profile.values():
+        for row in model.values():
+            if row["worker_seconds"]:
+                row["logical_tokens_per_worker_second"] = (
+                    row["input_tokens"] / row["worker_seconds"]
+                )
+    return dict(
+        probes_by_model_and_length=profile,
+        peak_allocated_bytes_per_gpu=max(r["peak_allocated_bytes"] for r in receipts),
+        optimization={
+            k: sum(r.get("optimization", {}).get(k, 0) for r in receipts) for k in counters
+        },
+    )
 
 
 def restore(net, job, expected_stamp):
@@ -91,12 +130,14 @@ def worker(work):
     import evaluate
     import validate
     import adapters
+    from ska_eval import optimized_ska
 
     if torch.cuda.device_count() != 1:
         raise RuntimeError("one visible GPU per evaluation worker required")
     first = work[0]["job"]
     net = adapters.load(first["kind"], Path(first["base"])).eval()
     adapters.set_readout(net, first["kind"], first["readout"])
+    eval_cache, ska_memo = {}, {}
     current = identity = None
     corpus = encoder = None
     for item in work:
@@ -115,6 +156,8 @@ def worker(work):
                 raise ValueError("base evaluation must precede continuation loads")
             restore(net, job, item["weight_stamp"])
             current, identity = job["weights"], expected
+            eval_cache.clear()
+            ska_memo.clear()
         elif current and (expected != identity or stamp(current) != item["weight_stamp"]):
             raise ValueError("changed checkpoint identity for cached model")
         elif not current and (job["step"] != 0 or job["arm"] != "base" or job["weight_hash"]):
@@ -129,29 +172,35 @@ def worker(work):
                     setattr(args, k, Path(getattr(args, k)))
             before = time.monotonic()
             torch.cuda.reset_peak_memory_stats()
-            if job["task"] == "evaluate":
-                if corpus is None:
-                    corpus = Corpus(args.data)
-                    encoder = load_tokenizer(args.tokenizer)
-                if corpus.signature != args.signature:
-                    raise ValueError("changed data manifest")
-                if args.reuse and digest(args.reuse) != args.reuse_hash:
-                    raise ValueError("changed reference results")
-                args.corpus = corpus
-                args.encoder = encoder
-                args.weight_meta = {k: job[k] for k in ("step", "arm", "lr")}
-                tokens = evaluate.score(args, net)
-            elif job["task"] == "validate":
-                validate.run(args, net)
-                tokens = (b - a) * WINDOW
-            else:
-                raise ValueError("invalid CUDA task")
+            args.eval_cache = eval_cache
+            args.eval_stats = {}
+            with optimized_ska(
+                job.get("ska_eval_fast", False) and job["kind"] == "ska", args.eval_stats, ska_memo
+            ):
+                if job["task"] == "evaluate":
+                    if corpus is None:
+                        corpus = Corpus(args.data)
+                        encoder = load_tokenizer(args.tokenizer)
+                    if corpus.signature != args.signature:
+                        raise ValueError("changed data manifest")
+                    if args.reuse and digest(args.reuse) != args.reuse_hash:
+                        raise ValueError("changed reference results")
+                    args.corpus = corpus
+                    args.encoder = encoder
+                    args.weight_meta = {k: job[k] for k in ("step", "arm", "lr")}
+                    tokens = evaluate.score(args, net)
+                elif job["task"] == "validate":
+                    validate.run(args, net)
+                    tokens = (b - a) * WINDOW
+                else:
+                    raise ValueError("invalid CUDA task")
             args.out.replace(dest)
         rec = dict(
             job=job,
             start=a,
             stop=b,
             input_tokens=tokens,
+            optimization=args.eval_stats,
             digest=digest(dest),
             seconds=time.monotonic() - before,
             peak_allocated_bytes=torch.cuda.max_memory_allocated(),

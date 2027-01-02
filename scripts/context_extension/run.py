@@ -50,7 +50,16 @@ def settings(user):
         - {"parallel_evals", "readout", "avg7", "source", "mamba_repo", "original_bases"}
     )
     if not tpu:
-        unknown.discard("cuda_eval_mode")
+        unknown -= {"cuda_eval_mode", "eval_batch_tokens", "ska_eval_fast"}
+        # Older configs retain their previous scalar behavior until opted in.
+        budget = c.setdefault("eval_batch_tokens", 0)
+        if type(budget) is not int or budget < 0 or budget > 524288:
+            raise ValueError("eval_batch_tokens must be between 0 and 524288")
+        if type(c.setdefault("ska_eval_fast", False)) is not bool:
+            raise ValueError("ska_eval_fast must be a boolean")
+        if c.get("cuda_eval_mode") == "jobs" and (budget or c["ska_eval_fast"]):
+            raise ValueError("batching and optimized SKA require sharded CUDA")
+
         if c.setdefault("cuda_eval_mode", "sharded") not in ("sharded", "jobs"):
             raise ValueError("expected cuda_eval_mode sharded or jobs")
     if tpu:
@@ -238,6 +247,21 @@ def plan(c):
             if budget["uncached_probe_input_tokens"] != eval_tokens:
                 raise ValueError("inconsistent CUDA budget")
             extra["cuda_projection"] = budget
+            extra["eval_batch_tokens"] = c["eval_batch_tokens"]
+            extra["ska_eval_fast"] = c["ska_eval_fast"]
+            if c["devices"] == c["parallel_evals"] == 8:
+                from h200_target import estimate as deadline
+
+                target = deadline(c)
+                extra["target_12h"] = {
+                    key: target[key]
+                    for key in (
+                        "required_eval_tps_per_gpu",
+                        "evaluation_budget_hours",
+                        "training_scenarios",
+                        "assumptions",
+                    )
+                }
             eval_tokens = budget["probe_input_tokens"]
     else:
         extra["tpu_eval_mode"] = c["tpu_eval_mode"]
@@ -1040,6 +1064,70 @@ class ShardedStudy(Study):
 class CudaStudy(ShardedStudy):
     """One process per CUDA device and architecture."""
 
+    def checkpoint(self, k, arm, step):
+        job = super().checkpoint(k, arm, step)
+        job.update(
+            eval_batch_tokens=self.c["eval_batch_tokens"],
+            ska_eval_fast=k == "ska" and self.c["ska_eval_fast"],
+        )
+        return job
+
+    def update_pace(self):
+        if (
+            self.c.get("_check")
+            or self.c.get("_bench")
+            or self.c["devices"] != 8
+            or self.c["parallel_evals"] != 8
+        ):
+            return
+        if not hasattr(self, "launch_time"):
+            return
+        # Timing has no role in eligibility, schedule selection or stopping.
+        from h200_pace import report as pace
+
+        try:
+            record = self.out / "h200-pace.json"
+            if self.resumed and record.is_file() and (self.out / "summary.json").is_file():
+                # A no-op invocation cannot improve a verified end-to-end clock.
+                previous = json.loads(record.read_text())
+                if "full_study_wall_hours" in previous:
+                    return
+            observed = pace(self.out)
+            wall = time.monotonic() - self.launch_time
+            outside = max(
+                0,
+                wall - observed.get("training_seconds", 0) - observed.get("evaluation_seconds", 0),
+            )
+            if not self.resumed:
+                observed = pace(self.out, extra_hours=outside / 3600)
+            else:
+                observed["warnings"].append(
+                    "Resumed run. Previous downtime and incomplete attempts cannot be reconstructed."
+                )
+                observed["under_target"] = None
+            observed.update(current_invocation_seconds=wall, resumed=self.resumed)
+            final = self.out / "summary.json"
+            if final.is_file() and not self.resumed:
+                result = json.loads(final.read_text())
+                full = (
+                    result.get("stage") == 512
+                    and self.c["max_length"] >= 262144
+                    and "test" in result
+                )
+                standard = (self.c["test_pairs"], self.c["dev_pairs"]) == (256, 64)
+                if full and standard and observed.get("projected_hours") is not None:
+                    observed["full_study_wall_hours"] = wall / 3600
+                    observed["completed_full_study_under_12h"] = wall < 12 * 3600
+            write(record, observed)
+            if observed.get("projected_hours") is not None:
+                print(
+                    f"Through-cap pace {observed['projected_hours']:.2f} h. "
+                    f"See {self.out / 'h200-pace.json'} for coverage and exclusions.",
+                    flush=True,
+                )
+        except (OSError, TypeError, KeyError, ArithmeticError, ValueError) as exc:
+            print(f"Pace unavailable: {exc}", flush=True)
+
 
 class TpuStudy(ShardedStudy):
     """One JAX process owns the complete local mesh at each evaluation barrier."""
@@ -1054,11 +1142,13 @@ class TpuStudy(ShardedStudy):
 
 
 def execute(config, check_only=False):
+    launch_time = time.monotonic()
     c = check_settings(config) if check_only else settings(config)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 or "LOCAL_RANK" in os.environ:
         raise RuntimeError("launch once outside torchrun, not once per device")
     out = Path(c["out"])
     with exclusive(out) as lease:
+        resumed = (out / "run.json").exists()
         source = {
             str(p.relative_to(REPO)): digest(p)
             for base in (HERE, REPO / "koopman_lm", REPO / "experimentation" / "training")
@@ -1072,7 +1162,12 @@ def execute(config, check_only=False):
         if c.get("tpu_eval_mode") == "sharded":
             driver = TpuStudy
         study = driver(c, lease, signature)
+        if isinstance(study, CudaStudy):
+            study.launch_time = launch_time
+            study.resumed = resumed
         result = study.check() if check_only else study.run()
+        if isinstance(study, CudaStudy):
+            study.update_pace()
         print(
             json.dumps(
                 dict(

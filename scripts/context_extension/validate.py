@@ -81,15 +81,96 @@ def _tokens(file):
     return t
 
 
+def _score_groups(a, model, ids, count, batch, limit):
+    """Yield loss scalars in order. Only the backbone may see extra windows."""
+    import torch
+    import torch.nn.functional as F
+    from adapters import hidden
+
+    stats = getattr(a, "eval_stats", None)
+    if stats is None:
+        stats = {}
+    width = min(8, count, max(1, limit // WINDOW)) if limit else batch
+    if limit:
+        stats.update(
+            validation_batch_requested=width,
+            validation_batch_selected=width,
+            validation_batch_rejected=0,
+            validation_mismatch_count=0,
+            validation_oom_count=0,
+            validation_audit_tokens=0,
+            validation_batched_tokens=0,
+            validation_single_tokens=0,
+        )
+
+    def loss(h, y):
+        # Preserve the original four 512-row projections and scalar additions
+        # per window. In legacy CLI --batch mode this covers the entire group.
+        return sum(
+            F.cross_entropy(model.lm_head(u).float(), v, reduction="sum")
+            for u, v in zip(h.split(512), y.split(512), strict=True)
+        )
+
+    def score(x, y, audit):
+        h = hidden(model, a.kind, x)
+        if not limit or len(x) == 1:
+            return [loss(h.flatten(0, 1), y.flatten())]
+        if audit:
+            # Check all positions, including the last row in the first group.
+            # Never accept a tolerance when a different GEMM changes a value.
+            for j in range(len(x)):
+                ref = hidden(model, a.kind, x[j : j + 1])
+                stats["validation_audit_tokens"] += WINDOW
+                if ref.dtype != h.dtype or not torch.equal(h[j : j + 1], ref):
+                    return None
+        return [loss(row, targets) for row, targets in zip(h, y, strict=True)]
+
+    audit = bool(limit)
+    i = 0
+    while i < count:
+        # Never use an unchecked batch shape or duplicate a validation window.
+        size = 1 if limit and count - i < width else min(width, count - i)
+        z = ids[i * WINDOW : (i + size) * WINDOW + 1]
+        x, y = z[:-1].view(size, WINDOW), z[1:].view(size, WINDOW)
+        try:
+            values = score(x, y, audit)
+        except torch.cuda.OutOfMemoryError:
+            if not limit or size == 1:
+                raise
+            stats["validation_oom_count"] += 1
+            stats["validation_batch_rejected"] = size
+            width = size // 2
+            stats["validation_batch_selected"] = width
+            audit = True
+        else:
+            if values is None:
+                # Retry the original windows on the scalar path.
+                stats["validation_batch_rejected"] = size
+                stats["validation_mismatch_count"] += 1
+                stats["validation_audit_tokens"] += size * WINDOW
+                width = stats["validation_batch_selected"] = 1
+                continue
+            if limit:
+                key = "validation_single_tokens" if size == 1 else "validation_batched_tokens"
+                stats[key] += size * WINDOW
+            audit = False
+            i += size
+            yield values
+            continue
+        # The failed group's traceback has released its tensors by this point.
+        if ids.is_cuda:
+            torch.cuda.empty_cache()
+
+
 def run(a, model=None):
     """Score [start, stop). A supplied model is already restored and configured for eval."""
     import torch
-    import torch.nn.functional as F
-    from adapters import hidden, load, set_readout
+    from adapters import load, set_readout
 
     windows = getattr(a, "windows", None)
     windows = TOTAL if windows is None else windows
     batch = getattr(a, "batch", 1)
+    limit = getattr(a, "eval_batch_tokens", 0)
     start = getattr(a, "start", 0)
     stop = getattr(a, "stop", None)
     stop = windows if stop is None else stop
@@ -97,6 +178,8 @@ def run(a, model=None):
     _range(start, stop, windows)
     if type(batch) is not int or batch < 1 or (out is not None and batch != 1):
         raise ValueError("need a positive batch, exactly one for sharded validation")
+    if type(limit) is not int or limit < 0 or (limit and batch != 1):
+        raise ValueError("eval_batch_tokens requires a nonnegative integer and batch=1")
     t = _tokens(a.val / "train.bin")
     if model is None:
         model = load(a.kind, a.base).eval()
@@ -121,20 +204,13 @@ def run(a, model=None):
         )
         # Cache BF16 casts only while this model's weights stay fixed.
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=ids.is_cuda):
-            for i in range(0, count, batch):
-                end = min(count, i + batch)
-                z = ids[WINDOW * i : WINDOW * end + 1]
-                x, y = z[:-1].view(-1, WINDOW), z[1:].view(-1, WINDOW)
-                h = hidden(model, a.kind, x)
-                pieces = [
-                    F.cross_entropy(model.lm_head(u).float(), v, reduction="sum")
-                    for u, v in zip(h.flatten(0, 1).split(512), y.flatten().split(512))
-                ]
-                # Preserve the original four-tile sum and defer the host sync.
-                pending.append(sum(pieces))
-                if len(pending) == 256 or end == count:
+            for values in _score_groups(a, model, ids, count, batch, limit):
+                pending.extend(values)
+                if len(pending) >= 256:
                     losses.extend(torch.stack(pending).cpu().tolist())
                     pending.clear()
+            if pending:
+                losses.extend(torch.stack(pending).cpu().tolist())
     _losses(losses, (count + batch - 1) // batch)
     nll = _mean_loss(losses, count)
     ppl = _perplexity(nll)
@@ -153,6 +229,8 @@ def run(a, model=None):
         ppl=ppl,
         archive_ppl=REFERENCE[a.kind],
     )
+    if limit and getattr(a, "eval_stats", None) is not None:
+        result["eval_stats"] = a.eval_stats
     if count == TOTAL and not a.weights:
         result["relative_change_vs_archive"] = ppl / REFERENCE[a.kind] - 1
     print(json.dumps(result))
@@ -169,4 +247,7 @@ if __name__ == "__main__":
     p.add_argument("--stop", type=int, help="Last window, exclusive")
     p.add_argument("--out", type=Path, help="Write per-window loss sums for a worker shard")
     p.add_argument("--batch", type=int, default=1)
-    run(p.parse_args())
+    p.add_argument("--eval-batch-tokens", type=int, default=0, help="Cap checked backbone batching")
+    args = p.parse_args()
+    args.eval_stats = {}
+    run(args)

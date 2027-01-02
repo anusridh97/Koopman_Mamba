@@ -17,7 +17,7 @@ from stimuli import probes
 NATURAL = ("nll", "half_gain", "short_gain", "swap_gain")
 
 
-def positions(logits, codes):
+def position_values(logits, codes):
     """Tie-safe eight-way accuracy, full vocabulary hit, and directional log odds."""
     if len(codes) != 8:
         raise ValueError("invalid codes or logits")
@@ -26,8 +26,7 @@ def positions(logits, codes):
     hit = (correct == picked.amax(dim=1)) & ((picked == correct[:, None]).sum(1) == 1)
     greedy = (correct == logits.amax(dim=1)) & ((logits == correct[:, None]).sum(1) == 1)
     margin = (picked[0, 0] - picked[0, 1] + picked[1, 1] - picked[1, 0]) / 2
-    # Fetch the four scalars and validity flag in one device synchronization.
-    acc8, both, top1, margin, valid = torch.stack(
+    return torch.stack(
         (
             hit.float().mean(),
             hit.all().float(),
@@ -35,7 +34,11 @@ def positions(logits, codes):
             margin,
             torch.isfinite(logits).all(),
         )
-    ).tolist()
+    )
+
+
+def positions(logits, codes):
+    acc8, both, top1, margin, valid = position_values(logits, codes).tolist()
     if not valid:
         raise ValueError("invalid codes or logits")
     return {"acc8": acc8, "both": both, "top1": top1, "margin": margin}
@@ -160,6 +163,14 @@ def score(args, model=None):
         torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"),
     ):
         print(json.dumps({"meta": info, "pairs": m, "lengths": lengths}), file=f, flush=True)
+        if getattr(args, "eval_batch_tokens", 0):
+            from h200_eval import run as grouped
+
+            count, results = grouped(args, model, rows, start, stop, lengths, previous, encode)
+            for key in sorted(results):
+                print(json.dumps(results[key], allow_nan=False), file=f)
+            print(json.dumps({"complete": True}), file=f)
+            return count
         for j in range(2 * start, 2 * stop):
             # Use the global document index for the foil, RNG stream and depth.
             base = rows[j, -lengths[-1] - 1 : -1].astype(np.int64)

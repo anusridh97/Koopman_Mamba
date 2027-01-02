@@ -3,6 +3,8 @@
   "devices": 8,
   "parallel_evals": 8,
   "cuda_eval_mode": "sharded",
+  "eval_batch_tokens": 524288,
+  "ska_eval_fast": true,
   "mamba_repo": "/scratch/mamba-e9594ce",
   "bases": {
     "ska": "/scratch/f02e4a8f/final",
