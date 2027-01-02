@@ -1,6 +1,8 @@
 {
   "backend": "cuda",
   "devices": 8,
+  "parallel_evals": 8,
+  "cuda_eval_mode": "sharded",
   "mamba_repo": "/scratch/mamba-e9594ce",
   "bases": {
     "ska": "/scratch/f02e4a8f/final",

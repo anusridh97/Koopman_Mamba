@@ -18,6 +18,9 @@ import time
 import numpy as np
 
 from compare import read, report
+from cuda_shards import dispatch, stamp
+from eval_budget import estimate
+from validate import TOTAL
 from horizon import horizons
 from identities import REFERENCE, VAL, WEIGHTS
 from plan import BATCH, Corpus, STAGES, TOKENIZER, load_tokenizer, counts, digest
@@ -45,6 +48,10 @@ def settings(user):
         - DEFAULTS.keys()
         - {"parallel_evals", "readout", "avg7", "source", "mamba_repo", "original_bases"}
     )
+    if not tpu:
+        unknown.discard("cuda_eval_mode")
+        if c.setdefault("cuda_eval_mode", "sharded") not in ("sharded", "jobs"):
+            raise ValueError("expected cuda_eval_mode sharded or jobs")
     if tpu:
         options = {
             "block": (128, 64, 256),
@@ -62,7 +69,7 @@ def settings(user):
     for k in ("devices", "until", "max_length", "dev_pairs", "test_pairs"):
         if type(c[k]) is not int or c[k] < 1:
             raise ValueError(f"expected a positive integer for {k}")
-    c.setdefault("parallel_evals", 1 if tpu else min(3, c["devices"]))
+    c.setdefault("parallel_evals", 1 if tpu else c["devices"])
     c.setdefault("readout", 0 if tpu else 64)
     if (
         c["devices"] not in (1, 2, 4, 8)
@@ -186,6 +193,7 @@ def plan(c):
     if c.get("_check"):
         return dict(
             check_only=True,
+            parallel_evals=c["parallel_evals"],
             backend=c["backend"],
             devices=c["devices"],
             models=list(KINDS),
@@ -218,8 +226,19 @@ def plan(c):
         + 8 * probes(last, c["dev_pairs"], True)
         + 9 * probes(last, c["test_pairs"])
     )
+    extra = {}
+    if c["backend"] == "cuda":
+        extra["cuda_eval_mode"] = c["cuda_eval_mode"]
+        if c["cuda_eval_mode"] == "sharded":
+            budget = estimate(c)
+            if budget["uncached_probe_input_tokens"] != eval_tokens:
+                raise ValueError("inconsistent CUDA budget")
+            extra["cuda_projection"] = budget
+            eval_tokens = budget["probe_input_tokens"]
     archives = 18 + 6 * (len(stops) - 2)
     return dict(
+        **extra,
+        parallel_evals=c["parallel_evals"],
         backend=c["backend"],
         devices=c["devices"],
         pilot=list(ARMS),
@@ -456,10 +475,14 @@ class Study:
         if not self.tpu:
             visible = os.environ.get("CUDA_VISIBLE_DEVICES")
             self.mask = (
-                visible.split(",") if visible is not None else [str(i) for i in range(c["devices"])]
+                [x.strip() for x in visible.split(",")]
+                if visible is not None
+                else [str(i) for i in range(c["devices"])]
             )
             if len(self.mask) < c["devices"] or not all(self.mask):
                 raise ValueError("fewer visible GPUs than requested")
+            if len(set(self.mask)) != len(self.mask):
+                raise ValueError("duplicate visible GPU identifiers")
 
     def environment(self, k, slot):
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
@@ -485,6 +508,9 @@ class Study:
             paths.append(env["PYTHONPATH"])
         env["PYTHONPATH"] = os.pathsep.join(paths)
         return env
+
+    def fingerprint(self, task, path):
+        return artifact_digest(path)
 
     def call(self, task, k, name, flags, slot=0, until=None):
         root = self.out / name / task
@@ -541,7 +567,7 @@ class Study:
             x = receipt["result"]
             if artifact:
                 x = Path(x)
-                if not x.exists() or artifact_digest(x) != receipt["digest"]:
+                if not x.exists() or self.fingerprint(task, x) != receipt["digest"]:
                     raise ValueError(f"missing or changed artifact at {x}")
             return x
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=root))
@@ -578,7 +604,7 @@ class Study:
                 result=str(result) if isinstance(result, Path) else result,
                 seconds=time.monotonic() - started,
                 log=str(log),
-                digest=artifact_digest(result) if artifact else None,
+                digest=self.fingerprint(task, result) if artifact else None,
             ),
         )
         return result
@@ -646,14 +672,22 @@ class Study:
             raise ValueError(f"wrong evaluation layout for {path}")
         return path
 
+    def health_many(self, jobs):
+        return self.parallel(jobs, self.health)
+
     def health(self, slot, k, arm, step):
         name = f"{k}/{arm}-{step}"
         flags = [] if arm == "base" else ["--weights", self.weights[k, arm, step]]
         if arm == "base":
             self.call("preflight", k, name, ["--data", self.c["data"]], slot)
         ppl = self.call("validate", k, name, [*flags, "--val", self.c["val"]], slot)
+        return self.health_stats(slot, k, arm, step, ppl)
+
+    def health_stats(self, slot, k, arm, step, ppl):
         stats = dict(ppl=ppl)
         if "avg7" in self.c:
+            name = f"{k}/{arm}-{step}"
+            flags = [] if arm == "base" else ["--weights", self.weights[k, arm, step]]
             stats["avg7"] = self.call(
                 "avg7", k, name, [*flags, "--tokenizer", self.c["tokenizer"]], slot
             )
@@ -691,6 +725,14 @@ class Study:
         jobs = [(k, arm) for arm in arms for k in KINDS]
         return self.parallel(jobs, lambda slot, k, arm: self.score(k, arm, step, slot))
 
+    def diagnostic_scores(self, step, jobs):
+        return self.parallel(
+            jobs, lambda slot, k, arm, mode: self.score(k, arm, step, slot, control=mode)
+        )
+
+    def intact(self, arm, step):
+        return self.score("ska", arm, step, 0)
+
     def diagnostics(self, step, selected):
         jobs = [
             (k, arm, mode) for k in KINDS for arm in ("base", selected) for mode in ("cue", "load")
@@ -702,16 +744,14 @@ class Study:
         )
         # A common intact run is reused via receipts. Trim its 2K rows only
         # for the memory reset contrasts, which require a nonempty prefix.
-        paths = self.parallel(
-            jobs, lambda slot, k, arm, mode: self.score(k, arm, step, slot, control=mode)
-        )
+        paths = self.diagnostic_scores(step, jobs)
         controls = {}
         for mode in ("cue", "load"):
             controls[mode] = {
                 k: report([paths[k, selected, mode], paths[k, "base", mode]]) for k in KINDS
             }
         for arm in ("base", selected):
-            plain = self.score("ska", arm, step, 0)
+            plain = self.intact(arm, step)
             hdr, rows = read(plain)
             hdr["lengths"] = hdr["lengths"][1:]
             trim = self.out / f"{arm}-intact-above-2k.jsonl"
@@ -723,6 +763,9 @@ class Study:
                 for mode in ("ska", "mamba", "last2", "both")
             }
         write(self.out / "controls.json", controls)
+
+    def test_scores(self, step, jobs):
+        return self.parallel(jobs, lambda slot, k, arm: self.score(k, arm, step, slot, "test"))
 
     def test(self, step, selected):
         # Lock model and endpoint before reading the first test score.
@@ -738,7 +781,7 @@ class Study:
             ),
         )
         jobs = [(k, arm) for k in KINDS for arm in ("base", "reset", selected)]
-        p = self.parallel(jobs, lambda slot, k, arm: self.score(k, arm, step, slot, "test"))
+        p = self.test_scores(step, jobs)
         return dict(
             horizon={k: horizons(p[k, "base"], p[k, selected]) for k in KINDS},
             reset_horizon={k: horizons(p[k, "base"], p[k, "reset"]) for k in KINDS},
@@ -750,14 +793,17 @@ class Study:
             },
         )
 
-    def check(self):
+    def check_stats(self):
         def worker(slot, k):
             self.call("preflight", k, k, ["--data", self.c["data"]], slot)
             ppl = self.call("validate", k, k, ["--val", self.c["val"], "--windows", 8], slot)
             path = self.score(k, "base", 0, slot)
             return dict(smoke_ppl=ppl, probes=report([path], draws=10))
 
-        stats = self.parallel([(k,) for k in KINDS], worker)
+        return self.parallel([(k,) for k in KINDS], worker)
+
+    def check(self):
+        stats = self.check_stats()
         result = dict(
             check_only=True,
             stage=0,
@@ -772,7 +818,7 @@ class Study:
         return result
 
     def run(self):
-        base = self.parallel([(k, "base", 0) for k in KINDS], self.health)
+        base = self.health_many([(k, "base", 0) for k in KINDS])
         self.baselines = {k: base[k, "base", 0] for k in KINDS}
         write(self.out / "baselines.json", self.baselines)
         if not all(m["healthy"] for m in self.baselines.values()):
@@ -788,7 +834,7 @@ class Study:
                 break
             arms = ARMS if step == 64 else ("reset", winner)
             self.train(step, previous, arms)
-            health = self.parallel([(k, a, step) for a in arms for k in KINDS], self.health)
+            health = self.health_many([(k, a, step) for a in arms for k in KINDS])
             healthy = {a: all(health[k, a, step]["healthy"] for k in KINDS) for a in arms}
             block = dict(step=step, health={f"{k}-{a}": r for (k, a, _), r in health.items()})
             self.history.append(block)
@@ -828,6 +874,151 @@ class Study:
         return result
 
 
+class CudaStudy(Study):
+    """Partition the work inside each evaluation barrier without moving the barrier."""
+
+    def __init__(self, c, lease, signature):
+        super().__init__(c, lease, signature)
+        self.weight_stamps = {}
+        self.weight_hashes = {}
+        self.plain = {}
+
+    def fingerprint(self, task, path):
+        if task != "train":
+            return super().fingerprint(task, path)
+        before = stamp(path)
+        sha = artifact_digest(path)
+        if stamp(path) != before:
+            raise ValueError(f"training checkpoint changed while hashing {path}")
+        self.weight_stamps[str(path)] = before
+        self.weight_hashes[str(path)] = sha
+        return sha
+
+    def checkpoint(self, k, arm, step):
+        path = None if arm == "base" else str(self.weights[k, arm, step])
+        return dict(
+            kind=k,
+            base=self.c["bases"][k],
+            readout=self.c["readout"] if k == "ska" else 0,
+            signature=self.signature,
+            lr=self.c["lr"],
+            step=0 if arm == "base" else step,
+            arm=arm,
+            weights=path,
+            weight_hash=self.weight_hashes[path] if path else None,
+        )
+
+    def validation_job(self, k, arm, step):
+        check = self.c.get("_check")
+        name = k if check else f"{k}/{arm}-{step}"
+        return dict(
+            **self.checkpoint(k, arm, step),
+            task="validate",
+            root=str(self.out / name / "validate"),
+            windows=8 if check else TOTAL,
+            batch=1,
+            val=self.c["val"],
+        )
+
+    def probe_job(self, k, arm, step, control="plain", *, split="dev", reuse=None):
+        period = "base" if arm == "base" else f"{arm}-{step}"
+        root = self.out / f"{split}/{step}/{k}-{period}/{control}/evaluate"
+        lens = [2048, 8192] if self.c.get("_check") else lengths(self.c, step)
+        pairs = self.c[f"{split}_pairs"]
+        reset = control if control in ("ska", "both", "last2", "mamba") else "none"
+        sha = None
+        if reuse is not None:
+            if split != "dev":
+                raise ValueError("reuse is restricted to development")
+            sha = json.loads((reuse.parent / "done.json").read_text())["digest"]
+            if digest(reuse) != sha:
+                raise ValueError(f"changed reference scores at {reuse}")
+        return dict(
+            **self.checkpoint(k, arm, step),
+            task="evaluate",
+            root=str(root),
+            data=self.c["data"],
+            tokenizer=self.c["tokenizer"],
+            seed=71,
+            split=split,
+            lengths=lens[1:] if reset != "none" else lens,
+            pairs=min(8, pairs) if step == 16 else pairs,
+            reset=reset,
+            cue=control == "cue",
+            records=32 if control == "load" else 8,
+            reuse=str(reuse) if reuse else None,
+            reuse_hash=sha,
+        )
+
+    def preflights(self, jobs):
+        def run_one(slot, k, arm, step):
+            name = k if self.c.get("_check") else f"{k}/{arm}-{step}"
+            self.call("preflight", k, name, ["--data", self.c["data"]], slot)
+
+        bases = [job for job in jobs if job[1] == "base"]
+        if bases:
+            self.parallel(bases, run_one)
+
+    def health_many(self, jobs):
+        self.preflights(jobs)
+        ppls = dispatch(self, {j: self.validation_job(*j) for j in jobs}, run_process)
+        return self.parallel(jobs, lambda slot, *j: self.health_stats(slot, *j, ppls[j]))
+
+    def check_stats(self):
+        self.preflights([(k, "base", 0) for k in KINDS])
+        jobs = {}
+        for k in KINDS:
+            jobs[k, "ppl"] = self.validation_job(k, "base", 0)
+            jobs[k, "probe"] = self.probe_job(k, "base", 0)
+        res = dispatch(self, jobs, run_process)
+        return {
+            (k,): dict(smoke_ppl=res[k, "ppl"], probes=report([res[k, "probe"]], draws=10))
+            for k in KINDS
+        }
+
+    def dev(self, step, arms):
+        jobs = {(k, a): self.probe_job(k, a, step) for a in arms for k in KINDS}
+        scores = dispatch(self, jobs, run_process)
+        self.plain.update({(k, a, step): p for (k, a), p in scores.items()})
+        return scores
+
+    def intact(self, arm, step):
+        return self.plain["ska", arm, step]
+
+    def diagnostic_scores(self, step, jobs):
+        extend = lengths(self.c, step) != lengths(self.c, 64)
+        base = self.intact("base", 64)
+        if extend:
+            extra = self.probe_job("ska", "base", step, reuse=base)
+            base = dispatch(self, {"intact": extra}, run_process)["intact"]
+        self.plain["ska", "base", step] = base
+
+        # For a longer grid the frozen Mamba-3 models have no intact rows
+        # above the pilot cap. Calculate those natural scores once in cue.
+        first = {}
+        delayed = []
+        for k, arm, mode in jobs:
+            key = (k, arm, mode)
+            if extend and arm == "base" and k != "ska" and mode == "load":
+                delayed.append(key)
+                continue
+            ref_step = 64 if arm == "base" and k != "ska" else step
+            first[key] = self.probe_job(k, arm, step, mode, reuse=self.plain[k, arm, ref_step])
+        paths = dispatch(self, first, run_process)
+        if delayed:
+            last = {
+                (k, a, m): self.probe_job(k, a, step, m, reuse=paths[k, a, "cue"])
+                for k, a, m in delayed
+            }
+            paths.update(dispatch(self, last, run_process))
+        return paths
+
+    def test_scores(self, step, jobs):
+        return dispatch(
+            self, {(k, a): self.probe_job(k, a, step, split="test") for k, a in jobs}, run_process
+        )
+
+
 def execute(config, check_only=False):
     c = check_settings(config) if check_only else settings(config)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 or "LOCAL_RANK" in os.environ:
@@ -841,7 +1032,8 @@ def execute(config, check_only=False):
         }
         pin(out / "run.json", dict(config=c, source=source))
         signature = prepare(c, out)
-        study = Study(c, lease, signature)
+        driver = CudaStudy if c.get("cuda_eval_mode") == "sharded" else Study
+        study = driver(c, lease, signature)
         result = study.check() if check_only else study.run()
         print(
             json.dumps(
