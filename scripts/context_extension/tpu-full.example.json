@@ -1,0 +1,26 @@
+{
+  "backend": "tpu",
+  "devices": 8,
+  "bases": {
+    "ska": "/scratch/jax-weights/ska",
+    "mimo": "/scratch/jax-weights/mimo",
+    "siso": "/scratch/jax-weights/siso"
+  },
+  "tokenizer": "/scratch/f02e4a8f/final",
+  "val": "/scratch/tok100b/val",
+  "source": "/scratch/long-documents",
+  "data": "/scratch/packs/context-512",
+  "out": "/scratch/context-study/tpu-full-01",
+  "until": 512,
+  "max_length": 262144,
+  "dev_pairs": 64,
+  "test_pairs": 256,
+  "original_bases": {
+    "ska": "/scratch/f02e4a8f/final",
+    "mimo": "/scratch/mamba3-mimo-1.5b",
+    "siso": "/scratch/mamba3-siso-1.5b"
+  },
+  "block": 128,
+  "tile": 512,
+  "micro_tokens": 8192
+}

@@ -1,0 +1,19 @@
+{
+  "backend": "cuda",
+  "devices": 8,
+  "mamba_repo": "/scratch/mamba-e9594ce",
+  "bases": {
+    "ska": "/scratch/f02e4a8f/final",
+    "mimo": "/scratch/mamba3-mimo-1.5b",
+    "siso": "/scratch/mamba3-siso-1.5b"
+  },
+  "tokenizer": "/scratch/f02e4a8f/final",
+  "val": "/scratch/tok100b/val",
+  "source": "/scratch/long-documents",
+  "data": "/scratch/packs/context-64",
+  "out": "/scratch/context-study/cuda-pilot-01",
+  "until": 64,
+  "max_length": 32768,
+  "dev_pairs": 64,
+  "test_pairs": 256
+}

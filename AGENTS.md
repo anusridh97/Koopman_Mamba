@@ -2,7 +2,34 @@
 
 **The GPU VMs were intentionally stopped after the compute budget was exhausted.** Do not start, allocate, submit, resume, or rerun GPU work until the owner explicitly approves a new budget. Stop any external spot recovery controller if it was armed; it may mistake an intentional stop for preemption. Do not power on a VM just to disable its worker or collect results. Use the CPU-only [results publication procedure](docs/results-publication.md) to backfill existing artifacts from accessible persistent storage, then monitor on a CPU host. The publisher cannot recover inaccessible or lost scratch. All GPU instructions below are historical and suspended during this hold.
 
-# Current task — offline SKA diagnostics at 30B tokens
+# Cody handoff — matched 1.5B context post-training
+
+**The budget hold above remains in effect.** The CPU plan below is safe while the VMs are off. Do not provision an accelerator, enable recovery, schedule a job or pass `--execute` on a paid host until a budget for this study is approved. This section is independent of the old 30B diagnostics and training instructions. Use a separate checkout of `anusridh97/matched-100b-exact-efficiency` at this commit. Never launch from a pretraining supervisor.
+
+## Prepare once
+
+1. Read the [study design](scripts/context_extension/README.md) and [launch guide](scripts/context_extension/RUN.md). Use one host with 1, 2, 4 or 8 local devices. Copy [cuda.example.json](scripts/context_extension/cuda.example.json) or [tpu.example.json](scripts/context_extension/tpu.example.json) to `/scratch/context.json` outside the checkout. Set the actual absolute paths and local device count. Set `out` to a fresh persistent location. An interrupted study needs its original config, checkout and output.
+2. Stage the [archived matched final](https://github.com/anusridh97/Koopman_Mamba/blob/b26798db74b8c9985b29e85a1cb25a3ce6b9b263/docs/HANDOFF-2026-12-26-mamba3-matched.md) `f02e4a8f/final` at step 190,734, the two public 1.5B [Mamba-3 MIMO](https://huggingface.co/state-spaces/mamba3-mimo-1.5b) and [SISO](https://huggingface.co/state-spaces/mamba3-siso-1.5b) releases, Llama-3.1 tokenizer and archived validation directory. Keep the 30B snapshot and 1.688B peer out of this study. Check the [exact file identities](scripts/context_extension/identities.py). CUDA uses the lab Mamba-2 environment plus a clean state-spaces/mamba tree at `e9594ce1c732d97440f0332fdc43170a2294dbfa`. TPU can [convert directly from the three original directories](scripts/context_extension/tpu/README.md) on first launch.
+3. Supply curated long-document JSONL banks in `source` or a prepared pack in `data`. Keep adjacent held-out documents domain matched and split by document family. The driver packs missing data once. It cannot recover weights or documents from a stopped machine. Supply a frozen `avg7` executable if available. Results without it are provisional.
+4. Pick a budget before launch. The default is a complete 64-update comparison with 302M training tokens, about 2.49B evaluation inputs and roughly 324 GB of retained checkpoints plus working space. For conditional scale-up **from the start**, use [cuda-full.example.json](scripts/context_extension/cuda-full.example.json) or [tpu-full.example.json](scripts/context_extension/tpu-full.example.json). Those caps allow 512 updates, 64K training, 256K evaluation, 1.711B training tokens, about 19.29B evaluation inputs and about 648 GB of checkpoints. These figures exclude compilation, retries, downstream tasks and preflights. Device fit and throughput need measurements.
+
+## One command from the repository root
+
+Preview the budget on CPU with `python scripts/context_extension/run.py --config /scratch/context.json`. This only validates the plan. After budget approval, an optional first device check appends `--check-only --execute` and runs gradients, eight validation windows and two dev pairs per model without training. It can use just four 8,193-token development documents. Its results stay under the sibling `out.check-only` path.
+
+For the entire authorized configuration, launch **one** driver outside torchrun or a per-device fan-out.
+
+```bash
+python scripts/context_extension/run.py --config /scratch/context.json --execute
+```
+
+The driver verifies inputs, runs preflight, checks archived 2K perplexity, compares direct 8K, a 4K bridge and matched 2K resets for every model, then applies the same continuation decision to all three. It runs memory and interference controls and locks the endpoint before final scoring. An eligible endpoint can show no improvement. Never describe the planned maximum as achieved.
+
+After interruption rerun that command unchanged. Check the printed attempt log and `done.json` receipts. Inspect `baselines.json`, `step-*.json`, `controls.json`, `endpoint.json` and `summary.json` in the output root. Report the stop reason, 2K retention, observed horizons and censoring, held-out Koopman versus MIMO interaction with its paired interval, SISO contrast, resource use and missing downstream checks. Keep full checkpoints, corpora and private paths off GitHub. The existing results publisher is separate and does not ingest these files.
+
+---
+
+# Archived task — offline SKA diagnostics at 30B tokens
 
 Run only this section for the active matched 1.5B run `d2c55a72`, seed 42. This section is archived while the budget hold above is active. The existing training instructions below are for a separate task. Do not run the trainer, resume, pause, signal workers, edit the live checkout, reuse its allocation, or change its saved state. Do not use a training split as a substitute for validation.
 
