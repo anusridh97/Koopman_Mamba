@@ -1,6 +1,10 @@
+# Budget hold — results publication only (2027-01-02)
+
+**The GPU VMs were intentionally stopped after the compute budget was exhausted.** Do not start, allocate, submit, resume, or rerun GPU work until the owner explicitly approves a new budget. Stop any external spot recovery controller if it was armed; it may mistake an intentional stop for preemption. Do not power on a VM just to disable its worker or collect results. Use the CPU-only [results publication procedure](docs/results-publication.md) to backfill existing artifacts from accessible persistent storage, then monitor on a CPU host. The publisher cannot recover inaccessible or lost scratch. All GPU instructions below are historical and suspended during this hold.
+
 # Current task — offline SKA diagnostics at 30B tokens
 
-Run only this section for the active matched 1.5B run `d2c55a72`, seed 42. **Leave training running.** The existing training instructions below are for a separate task. Do not run the trainer, resume, pause, signal workers, edit the live checkout, reuse its allocation, or change its saved state. Do not use a training split as a substitute for validation.
+Run only this section for the active matched 1.5B run `d2c55a72`, seed 42. This section is archived while the budget hold above is active. The existing training instructions below are for a separate task. Do not run the trainer, resume, pause, signal workers, edit the live checkout, reuse its allocation, or change its saved state. Do not use a training split as a substitute for validation.
 
 ## One submission
 

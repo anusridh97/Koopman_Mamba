@@ -1,5 +1,7 @@
 # Recover a matched run on a standalone Nebius spot VM
 
+**Budget hold (2027-01-02):** do not arm recovery or restart GPU VMs until explicitly authorized. Cancel any already-running external controller. For results-only recovery, see [CPU-only publication](results-publication.md).
+
 Use this for one dedicated Linux GPU VM and one existing, trusted `JOB` from
 [the matched training procedure](../AGENTS.md#5-prepare-the-measured-winner-for-one-node).
 The trainer and recovery service share the original checkout. The controller

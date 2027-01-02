@@ -94,25 +94,37 @@ def main():
         device = torch.device("cuda:0")
         torch.set_num_threads(1)
         out.mkdir(parents=True, exist_ok=False)
-        print(f"Loading {args.checkpoint} on {gpu['device']}", flush=True)
-        model, cfg, ckpt = load_checkpoint(args.checkpoint, device)
-        batch, data = load_heldout(args.heldout, cfg, args.sequences, args.train_dir)
-        if data["shared_fineweb_files"]:
-            raise ValueError("Shared FineWeb source files. Provide an independent held-out shard.")
-        rev = Path("SKA30B_REVISION")
-        revision = (rev.read_text().strip() if rev.is_file() else subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
-        manifest = dict(checkpoint=ckpt, data=data, probes=args.probes, chunks=args.chunks,
-                        seed=42, gpu=gpu, eval_commit=revision or None,
-                        job_id=os.getenv("SLURM_JOB_ID"))
-        (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        print(json.dumps(manifest), flush=True)
-        results = evaluate(model, batch, device, out, args.probes, args.chunks)
-        report(out, manifest, *results)
-        info = dict(seconds=time.monotonic() - started,
-                    peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30)
-        (out / "complete.json").write_text(json.dumps(info) + "\n")
-        print(f"Completed {out / 'report.md'} {info}", flush=True)
+        try:
+            print(f"Loading {args.checkpoint} on {gpu['device']}", flush=True)
+            model, cfg, ckpt = load_checkpoint(args.checkpoint, device)
+            batch, data = load_heldout(args.heldout, cfg, args.sequences, args.train_dir)
+            if data["shared_fineweb_files"]:
+                raise ValueError("Shared FineWeb source files. Provide an independent held-out shard.")
+            rev = Path("SKA30B_REVISION")
+            revision = (rev.read_text().strip() if rev.is_file() else subprocess.run(
+                ["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip())
+            manifest = dict(checkpoint=ckpt, data=data, probes=args.probes, chunks=args.chunks,
+                            seed=42, gpu=gpu, eval_commit=revision or None,
+                            job_id=os.getenv("SLURM_JOB_ID"))
+            (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+            print(json.dumps(manifest), flush=True)
+            results = evaluate(model, batch, device, out, args.probes, args.chunks)
+            report(out, manifest, *results)
+            info = dict(seconds=time.monotonic() - started,
+                        peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30)
+            (out / "complete.json").write_text(json.dumps(info) + "\n")
+            print(f"Completed {out / 'report.md'} {info}", flush=True)
+        except BaseException as exc:
+            # A marker is local and contains no traceback, credentials or input paths.
+            # Hard kills and failures before directory creation remain unknown.
+            kind = ('interrupted' if isinstance(exc, KeyboardInterrupt) else
+                    'out_of_memory' if isinstance(exc, torch.cuda.OutOfMemoryError) else
+                    'evaluation_exception')
+            try:
+                (out / 'failure.json').write_text(json.dumps({'kind': kind}) + '\n')
+            except OSError:
+                pass  # Retain the original exception.
+            raise
 
 
 if __name__ == "__main__":
