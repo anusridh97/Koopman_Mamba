@@ -9,30 +9,23 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 import json
-import math
-import os
 import sys
 import tempfile
 import time
 
-from compare import METRICS
+from eval_shards import (
+    merge_scores as merge_scores,
+    part_paths,
+    publish,
+    verify_part as verify_part,
+)
 from plan import Corpus, digest, load_tokenizer
-from validate import WINDOW, merge_validation
+from validate import WINDOW, merge_validation as merge_validation
 
 
 def stamp(path):
     stat = Path(path).stat()
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
-
-
-def publish(path, obj):
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w") as f:
-        json.dump(obj, f, sort_keys=True, allow_nan=False)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
 
 
 def slices(job, lanes):
@@ -48,117 +41,8 @@ def slices(job, lanes):
             yield slot, start, min(last, start + limit)
 
 
-def merge_scores(paths, dest, job):
-    """Never let partial, misordered or mixed results into model selection."""
-    expected = {
-        k: job[k]
-        for k in (
-            "kind",
-            "readout",
-            "signature",
-            "step",
-            "arm",
-            "seed",
-            "split",
-            "records",
-            "cue",
-            "reset",
-        )
-    }
-    if job.get("weights"):
-        expected.update(weight_hash=job["weight_hash"], lr=job["lr"])
-    header = None
-    cursor = 0
-    tmp = dest.with_suffix(".partial")
-    with tmp.open("w") as out:
-        for start, stop, path in paths:
-            if start != cursor or not start < stop <= job["pairs"]:
-                raise ValueError("incorrect pair partition")
-            with path.open() as src:
-                head = json.loads(src.readline())
-                if (
-                    head["pairs"] != job["pairs"]
-                    or head["lengths"] != job["lengths"]
-                    or any(head["meta"].get(k) != v for k, v in expected.items())
-                ):
-                    raise ValueError(f"mismatched evaluation identity: {path}")
-                if header is None:
-                    header = head
-                    print(json.dumps(head, allow_nan=False), file=out)
-                elif head != header:
-                    raise ValueError(f"inconsistent workers at {path}")
-                for doc in range(2 * start, 2 * stop):
-                    for n in job["lengths"]:
-                        row = json.loads(src.readline())
-                        if (
-                            row["doc"] != doc
-                            or row["pair"] != doc // 2
-                            or row["length"] != n
-                            or any(not math.isfinite(row[m]) for m in METRICS)
-                        ):
-                            raise ValueError(f"wrong row order or invalid score: {path}")
-                        print(json.dumps(row, allow_nan=False), file=out)
-                if json.loads(src.readline()) != {"complete": True} or src.read().strip():
-                    raise ValueError("incomplete or surplus probe results")
-            cursor = stop
-        if cursor != job["pairs"]:
-            raise ValueError("incomplete pair coverage")
-        print(json.dumps(dict(complete=True)), file=out)
-        out.flush()
-        os.fsync(out.fileno())
-    tmp.replace(dest)
-
-
-def part_paths(job, start, stop):
-    parent = Path(job["root"]) / "parts" / f"{start:06d}-{stop:06d}"
-    return parent / "done.json", parent / "scores.jsonl"
-
-
-def verify_part(job, start, stop):
-    done, path = part_paths(job, start, stop)
-    meta = json.loads(done.read_text())
-    if (
-        meta["job"] != job
-        or (meta["start"], meta["stop"]) != (start, stop)
-        or not path.is_file()
-        or digest(path) != meta["digest"]
-    ):
-        raise ValueError(f"changed shard at {path}")
-    return path
-
-
-def dispatch(study, jobs, launch):
-    """Run one evaluation barrier. Reuse only complete and matching receipts."""
-    lanes = study.c["parallel_evals"]
-    pending = [{} for _ in range(lanes)]
-    results = {}
-    specs = list(jobs.values())
-    if len({j["root"] for j in specs}) != len(specs):
-        raise ValueError("duplicate evaluation destination")
-    started = time.monotonic()
-    for key, job in jobs.items():
-        root = Path(job["root"])
-        root.mkdir(parents=True, exist_ok=True)
-        done = root / "done.json"
-        if done.exists():
-            saved = json.loads(done.read_text())
-            if saved["job"] != job:
-                raise ValueError(f"changed evaluation at {done}")
-            path = root / ("scores.jsonl" if job["task"] == "evaluate" else "validation.json")
-            if digest(path) != saved["digest"]:
-                raise ValueError(f"modified evaluation artifact at {path}")
-            results[key] = (
-                path if job["task"] == "evaluate" else json.loads(path.read_text())["ppl"]
-            )
-            continue
-        for slot, start, stop in slices(job, lanes):
-            receipt, _ = part_paths(job, start, stop)
-            if not receipt.exists():
-                work = dict(job=job, start=start, stop=stop)
-                if job["weights"]:
-                    # Starts from the parent's already SHA-verified training artifact.
-                    work["weight_stamp"] = study.weight_stamps[job["weights"]]
-                pending[slot].setdefault(job["kind"], []).append(work)
+def launch_phase(study, pending, phase, launch):
+    lanes = len(pending)
 
     def lane(slot):
         for kind, work in pending[slot].items():
@@ -174,63 +58,12 @@ def dispatch(study, jobs, launch):
             print(f"CUDA slot {slot} {kind} ({len(work)} shards) -> {log}", flush=True)
             launch([sys.executable, Path(__file__).resolve(), task], log, env, study.lease)
 
-    if any(pending):
-        logs = study.out / "cuda-workers"
-        logs.mkdir(exist_ok=True)
-        phase = Path(tempfile.mkdtemp(prefix="phase-", dir=logs))
-        with ThreadPoolExecutor(max_workers=lanes) as pool:
-            list(pool.map(lane, range(lanes)))
+    with ThreadPoolExecutor(max_workers=lanes) as pool:
+        list(pool.map(lane, range(lanes)))
 
-    for key, job in jobs.items():
-        if key in results:
-            continue
-        root = Path(job["root"])
-        paths = [(a, b, verify_part(job, a, b)) for _, a, b in slices(job, lanes)]
-        if job["task"] == "evaluate":
-            path = root / "scores.jsonl"
-            merge_scores(paths, path, job)
-            value = path
-        else:
-            value = merge_validation([p for _, _, p in paths], job["windows"])
-            path = root / "validation.json"
-            publish(path, dict(ppl=value, windows=job["windows"], tokens=WINDOW * job["windows"]))
-        publish(
-            root / "done.json",
-            dict(
-                job=job,
-                result=str(value) if isinstance(value, Path) else value,
-                digest=digest(path),
-                shards=len(paths),
-                lanes=min(lanes, len(paths)),
-                merge_complete_seconds_since_dispatch=time.monotonic() - started,
-            ),
-        )
-        results[key] = value
-    if any(pending):
-        seconds = time.monotonic() - started
-        shards = [item for lane in pending for work in lane.values() for item in work]
-        # Record one wall clock per barrier including startup and merges. Concurrent
-        # shards must never be summed to estimate the elapsed time of a phase.
-        receipts = [
-            json.loads(part_paths(w["job"], w["start"], w["stop"])[0].read_text()) for w in shards
-        ]
-        tokens = sum(r["input_tokens"] for r in receipts)
-        summary = dict(
-            seconds=seconds,
-            input_tokens=tokens,
-            aggregate_tokens_per_second=tokens / seconds,
-            peak_allocated_bytes_per_gpu=max(r["peak_allocated_bytes"] for r in receipts),
-            workers=sum(map(bool, pending)),
-            shards=len(shards),
-            roots=sorted({item["job"]["root"] for item in shards}),
-        )
-        publish(phase / "timing.json", summary)
-        print(
-            f"CUDA evaluation: {seconds:.2f}s on {summary['workers']} lanes, "
-            f"{tokens / seconds:,.0f} input tokens/s across the host -> {phase}",
-            flush=True,
-        )
-    return results
+
+def performance(receipts):
+    return dict(peak_allocated_bytes_per_gpu=max(r["peak_allocated_bytes"] for r in receipts))
 
 
 def restore(net, job, expected_stamp):

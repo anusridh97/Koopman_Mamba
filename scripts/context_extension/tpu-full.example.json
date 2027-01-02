@@ -1,6 +1,8 @@
 {
   "backend": "tpu",
   "devices": 8,
+  "parallel_evals": 1,
+  "tpu_eval_mode": "sharded",
   "bases": {
     "ska": "/scratch/jax-weights/ska",
     "mimo": "/scratch/jax-weights/mimo",

@@ -31,7 +31,7 @@ Copy [cuda.example.json](cuda.example.json) or [tpu.example.json](tpu.example.js
 ```
 
 - Use the archived 100B-token matched Koopman final and the two official 1.5B Mamba-3 releases. For CUDA the environment supplies Mamba-2 for Koopman. The clean Mamba repository is prepended to the import path only for MIMO and SISO. CUDA defaults to sharding evaluations across all selected devices. Set `parallel_evals` between 1 and the device count to limit concurrency. Adjust it when changing the example device count. All workers exit before distributed training begins. Keep the node-local kernel caches accessible. The CUDA SKA readout defaults to 64 after a numerical preflight. Set `readout` to 0 for the dense path.
-- For TPU, change `backend` to `tpu`, remove `mamba_repo` and `cuda_eval_mode`, and set `bases` to three different JAX checkpoint directories. To create missing exports, add `original_bases` with the original three PyTorch directories shown above. An export runs once per missing base before the study. TPU jobs use the selected local devices in one Python process per task. Keep `parallel_evals` at 1 and `readout` at 0. Optional TPU settings are `block` (default 128), `tile` (512) and `micro_tokens` (8192). Changing a setting requires a new study directory. Verify that the intended sequence and batch fit the local devices.
+- For TPU, change `backend` to `tpu`, remove `mamba_repo` and `cuda_eval_mode`, and set `bases` to three different JAX checkpoint directories. To create missing exports, add `original_bases` with the original three PyTorch directories shown above. An export runs once per missing base before the study. Use `tpu_eval_mode` set to `sharded` (the default). One Python process owns all local JAX devices for an evaluation phase. Keep `parallel_evals` at 1 and `readout` at 0. Optional TPU settings are `block` (default 128), `tile` (512) and `micro_tokens` (8192). Changing a setting requires a new study directory. Verify that the intended sequence and batch fit the local devices.
 - Both backends accept 1, 2, 4 or 8 devices and a peak `lr` defaulting to 0.00002. Training tokens and scored examples are identical. CUDA honors an existing visible device list.
 - If `data` already contains a pack, omit `source`. When `data` does not exist, `source` supplies one JSONL file per training length bank plus dev.jsonl and test.jsonl. Use train-2048.jsonl and train-8192.jsonl for the pilot. Add train-16384.jsonl, train-32768.jsonl and train-65536.jsonl for each subsequent stage. Each record contains a unique `doc_id` and either `text` or pretokenized `tokens` with `tokenizer` set to `NousResearch/Meta-Llama-3.1-8B`. Each document must provide at least the bank length plus one token. Dev and test each need twice the larger of the two pair counts, each document at least `max_length + 1` tokens. Keep those two splits disjoint and pre-match distinct adjacent documents by domain. The driver verifies file digests before training. The producer must check document provenance and near duplicates.
 - For the optional downstream guard, supply `avg7` as an absolute executable path. It receives `--kind`, `--backend`, `--base`, `--readout`, `--tokenizer`, and `--weights` for continuations. Output a JSON line with numeric `avg7` on a 0–100 scale, using the same frozen seven-task evaluator for every checkpoint. Without this evaluator the driver labels the study provisional. The driver does not run external RULER or QA generation.
@@ -94,6 +94,27 @@ python scripts/context_extension/eval_budget.py --config /scratch/context.json -
 Each completed CUDA phase saves one `cuda-workers/phase-*/timing.json` with wall time including process startup and merge, aggregate input tokens/s, worker count and maximum PyTorch allocation on one GPU. The token count covers forwards actually performed during that attempt. Per-shard receipts under `parts/` record input counts, elapsed seconds, peak allocations and digests. Sum phase times for completed evaluation phases only. Concurrent worker times overlap. Report failed attempts, preflights, downstream scoring and training separately.
 
 For spot recovery, repeat the original command. Completed shards are verified before merging. Long probes checkpoint progress in groups of up to four pairs per worker at 256K. An incomplete group reruns. Keep the same source, config and inputs. Investigate any checksum mismatch before proceeding.
+
+## One eight-chip TPU host
+
+Use [tpu.example.json](tpu.example.json) or [tpu-full.example.json](tpu-full.example.json) with the same one-command launch. Use a [single VM with eight local chips](https://docs.cloud.google.com/tpu/docs/v6e), for example `ct6e-standard-8t`. A two-VM 2×4 slice requires a different launcher. The optimized JAX evaluation uses the same checkpoints, pair counts, interventions, holdout and order of decisions as CUDA. The TPU path already split documents across the local mesh before this change.
+
+For CPU-only planning with example whole-host prices in USD per hour, run the following from the repository root. Substitute the actual TPU config, rates and quotes.
+
+```bash
+python scripts/context_extension/tpu_budget.py --config /scratch/context.json --hourly 10.80 --h200-hourly 24
+```
+
+| Study through cap | Old TPU evaluation schedule, total | Optimized v6e total | Optimized v6e evaluation | Optimized H200 total |
+|---|---:|---:|---:|---:|
+| Pilot | 7.58 h | 7.26 h | 3.20 h | 4.01 h |
+| Full including pilot stages | 43.01 h | 40.64 h | 24.99 h | 23.23 h |
+
+These scenarios use the original v6e assumptions of 40,800 training tokens/s and 195,840 evaluation tokens/s for the host. They correspond to assumed 5% and 8% utilization at 6N and 2N FLOPs/token for a 1.5B model. They include a 2 h or 4 h overhead allowance. Only the removed forwards earn a time reduction in these estimates. Model reuse, compilation caching and overlap still need timing. No accelerator performance is inferred from CPU tests.
+
+- Set `--train-tps` and `--eval-tps` to TPU **host** rates, including padded inputs, plus `--overhead-hours`. Use `--h200-train-tps` for the whole GPU host and `--h200-eval-tps` per active GPU. Set `--h200-overhead-hours` separately. Avoid double counting overhead already reflected in a rate.
+- The comparison uses one order and assumes every gate passes. Queueing, retries, external Avg-7, storage and transfers are extra. Compare the [TPU rate card](https://cloud.google.com/tpu/pricing) with [DWS pricing](https://cloud.google.com/products/dws/pricing) and check the actual [Nebius spot quote](https://nebius.com/spot-prices). Multiply chip-hour prices by eight. The two Google tables can disagree.
+- Inspect [the TPU worker and recovery details](tpu/README.md#sharded-evaluation). At 256K a shape check cannot establish 32 GiB memory fit or the actual speed. Log parity, the compiler memory estimates and the observed counters separately.
 
 ## Decisions, recovery and results
 

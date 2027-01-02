@@ -18,7 +18,8 @@ import time
 import numpy as np
 
 from compare import read, report
-from cuda_shards import dispatch, stamp
+from cuda_shards import stamp
+from eval_shards import dispatch
 from eval_budget import estimate
 from validate import TOTAL
 from horizon import horizons
@@ -53,6 +54,9 @@ def settings(user):
         if c.setdefault("cuda_eval_mode", "sharded") not in ("sharded", "jobs"):
             raise ValueError("expected cuda_eval_mode sharded or jobs")
     if tpu:
+        unknown.discard("tpu_eval_mode")
+        if c.setdefault("tpu_eval_mode", "sharded") not in ("sharded", "jobs"):
+            raise ValueError("expected tpu_eval_mode sharded or jobs")
         options = {
             "block": (128, 64, 256),
             "tile": (512, 128, 256, 1024),
@@ -234,6 +238,16 @@ def plan(c):
             if budget["uncached_probe_input_tokens"] != eval_tokens:
                 raise ValueError("inconsistent CUDA budget")
             extra["cuda_projection"] = budget
+            eval_tokens = budget["probe_input_tokens"]
+    else:
+        extra["tpu_eval_mode"] = c["tpu_eval_mode"]
+        if c["tpu_eval_mode"] == "sharded":
+            from tpu_budget import estimate as tpu_estimate
+
+            budget = tpu_estimate(c)
+            if budget["uncached_probe_input_tokens"] != eval_tokens:
+                raise ValueError("inconsistent TPU budget")
+            extra["tpu_projection"] = budget
             eval_tokens = budget["probe_input_tokens"]
     archives = 18 + 6 * (len(stops) - 2)
     return dict(
@@ -874,7 +888,7 @@ class Study:
         return result
 
 
-class CudaStudy(Study):
+class ShardedStudy(Study):
     """Partition the work inside each evaluation barrier without moving the barrier."""
 
     def __init__(self, c, lease, signature):
@@ -886,6 +900,10 @@ class CudaStudy(Study):
     def fingerprint(self, task, path):
         if task != "train":
             return super().fingerprint(task, path)
+        if self.tpu:
+            sha = artifact_digest(path)
+            self.weight_hashes[str(path)] = sha
+            return sha
         before = stamp(path)
         sha = artifact_digest(path)
         if stamp(path) != before:
@@ -898,6 +916,7 @@ class CudaStudy(Study):
         path = None if arm == "base" else str(self.weights[k, arm, step])
         return dict(
             kind=k,
+            data=self.c["data"],
             base=self.c["bases"][k],
             readout=self.c["readout"] if k == "ska" else 0,
             signature=self.signature,
@@ -916,7 +935,7 @@ class CudaStudy(Study):
             task="validate",
             root=str(self.out / name / "validate"),
             windows=8 if check else TOTAL,
-            batch=1,
+            batch=2 if self.tpu else 1,
             val=self.c["val"],
         )
 
@@ -937,7 +956,6 @@ class CudaStudy(Study):
             **self.checkpoint(k, arm, step),
             task="evaluate",
             root=str(root),
-            data=self.c["data"],
             tokenizer=self.c["tokenizer"],
             seed=71,
             split=split,
@@ -1019,6 +1037,22 @@ class CudaStudy(Study):
         )
 
 
+class CudaStudy(ShardedStudy):
+    """One process per CUDA device and architecture."""
+
+
+class TpuStudy(ShardedStudy):
+    """One JAX process owns the complete local mesh at each evaluation barrier."""
+
+    def checkpoint(self, k, arm, step):
+        job = super().checkpoint(k, arm, step)
+        for key in ("backend", "devices", "block", "tile", "micro_tokens"):
+            job[key] = self.c[key]
+        if not job["weights"]:
+            job["weight_hash"] = digest(Path(job["base"]) / "manifest.json")
+        return job
+
+
 def execute(config, check_only=False):
     c = check_settings(config) if check_only else settings(config)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1 or "LOCAL_RANK" in os.environ:
@@ -1032,7 +1066,11 @@ def execute(config, check_only=False):
         }
         pin(out / "run.json", dict(config=c, source=source))
         signature = prepare(c, out)
-        driver = CudaStudy if c.get("cuda_eval_mode") == "sharded" else Study
+        driver = Study
+        if c.get("cuda_eval_mode") == "sharded":
+            driver = CudaStudy
+        if c.get("tpu_eval_mode") == "sharded":
+            driver = TpuStudy
         study = driver(c, lease, signature)
         result = study.check() if check_only else study.run()
         print(

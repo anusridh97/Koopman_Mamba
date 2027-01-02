@@ -13,7 +13,7 @@ python -c 'import jax; print(jax.__version__, jax.local_devices()); assert jax.d
 
 For conversion also install PyTorch and PyYAML. A CPU build of PyTorch suffices. A separate CPU export host needs NumPy, JAX, PyTorch and PyYAML. The CPU development environment used JAX 0.7.2 and PyTorch 2.8.0. Record exact package versions and TPU device kind before comparing measurements.
 
-1. Copy [tpu.example.json](../tpu.example.json) to `/scratch/context.json` and fill in the paths. Use [tpu-full.example.json](../tpu-full.example.json) only for an approved larger cap. Use 1, 2, 4 or 8 **local JAX devices**. Keep `parallel_evals` at 1. Run a single driver process. Multi-host slices are unsupported.
+1. Copy [tpu.example.json](../tpu.example.json) to `/scratch/context.json` and fill in the paths. Use [tpu-full.example.json](../tpu-full.example.json) only for an approved larger cap. Use 1, 2, 4 or 8 **local JAX devices**. Keep `parallel_evals` at 1 and `tpu_eval_mode` at `sharded`. Run a single driver process. Multi-host slices are unsupported.
 2. Point `original_bases` at three trusted PyTorch directories and `bases` at three new, distinct paths for the JAX exports. The first launch performs missing conversions automatically. Existing converted bases use the digest-checked manifest. Omit `original_bases` if exports were staged separately. Reserve roughly 18 GB for the three FP32 base exports, plus source files, scratch space and study checkpoints.
 3. Follow the [data instructions](../RUN.md). Use the same pack and tokenizer on CUDA and TPU. Keep the two output roots separate. Preview on CPU without `--execute`. After compute approval use the short device check, then launch the bounded experiment.
 
@@ -44,6 +44,16 @@ python scripts/context_extension/parity.py \
 
 The checker requires matching code, data, tokenizer, model identities and the actual 2K development example. It compares native CUDA and JAX on the final vocabulary logits (relative L2 below 2%), NLL (absolute change below 0.005 nats), global gradient norm (relative change below 5%) and eight validation windows (PPL within 1%). It also shows the 2K and 8K probe differences. The gradient norm alone cannot validate every gradient element. The numerical unit tests independently compare component adjoints to small PyTorch references. Cross-host parity is an additional check outside the single-host driver. Without CUDA results, label parity unverified. A full launch always checks 9,276 validation windows against each archived base before training.
 
+## Sharded evaluation
+
+The parent stays on CPU. The [worker](../tpu_shards.py) starts once per evaluation phase and runs the entire selected local mesh. With eight devices, one process uses eight chips on v6e. Every probe device receives a complete document or retrieval prompt. The driver waits for each phase to finish before training. External Avg-7 and preflight remain separate. Set `tpu_eval_mode` to `jobs` with a fresh output to audit the original whole-job schedule without cross-job result reuse.
+
+- Group requests by architecture and checkpoint. Only one set of FP32 inference weights is resident at a time. Static graph settings key the compiled functions. Weights remain dynamic. A bounded queue overlaps two batches, issues asynchronous host copies and returns results in order.
+- Compute natural and swapped scores once for matching development rows. Recompute both twins for changed prompts. Recompute intact-length, swapped and retrieval predictions under each memory intervention. The short and half references are unchanged. Reuse requires compatible checkpoint, code, data, tokenizer, probe metadata and development split. Keep the test locked until the endpoint has been written.
+- Each shard saves a digest and global pair or window range. Boundaries align with complete device batches, leaving padding only in the final batch. The 256K grid uses four pairs per shard on eight devices. Validation keeps two 2K windows per device. It scores 9,280 positions in the window batch grid, drops four copies and takes the original FP64 mean over the 9,276 ordered per-window losses before exponentiation.
+- After preemption, relaunch with the identical checkout, config and output. The driver validates completed receipts, finishes missing ranges and checks coverage before merging. Only the original scores contribute to bootstrap intervals.
+- `tpu-workers/phase-*/timing.json` records wall time including startup, device count, unpadded and padded inputs, rates and the highest reported per-device memory use if available. The one worker represents the entire mesh. Timing covers work performed on that attempt. Add failed attempts separately. See [host costs and rates](../RUN.md#one-eight-chip-tpu-host).
+
 ## Implementation and tuning
 
 - [engine.py](engine.py) partitions large FP32 weights and moments along a divisible dimension and keeps small vectors replicated. A single gather per sharded tensor precedes local accumulation. A reduce-scatter per sharded gradient follows the last microbatch. Norm clipping includes each replicated gradient once. The step donates old model and optimizer buffers. Full gathered weights and a local accumulated gradient still occupy device memory. See [JAX manual collectives](https://docs.jax.dev/en/latest/notebooks/shard_map.html).
@@ -60,6 +70,15 @@ JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 \
   python scripts/context_extension/tpu/trace.py --length 65536
 python scripts/context_extension/tpu/trace.py --compile-tpu --kind mimo \
   --length 8192 --block 128 --tile 512 --micro-tokens 8192
+```
+
+For the full study, trace both evaluation graphs as well. Repeat the commands with `--compile-tpu` on an approved TPU host to check XLA's memory analysis. An optional `--kind ska --reset last2` exercises a memory intervention. The validation graph uses `--task validate --length 2048`. CPU lowering uses abstract inputs and never scores a test document.
+
+```bash
+for task in nll retrieval; do
+  JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=8 \
+    python scripts/context_extension/tpu/trace.py --devices 8 --task "$task" --length 262144
+done
 ```
 
 Benchmark actual warm steps at each length before extrapolating cost. Compare the median `tps` excluding `first_shape` and report end-to-end time separately. The worker records available memory counters, pre-clip norm, NLL and step duration. Include first compilation, validation, diagnostics and saves in any budget estimate. Never infer a TPU speedup from the CPU graph.

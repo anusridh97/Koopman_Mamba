@@ -1,13 +1,14 @@
 """JAX backend for the matched context driver. One process per TPU host."""
 
 import argparse
+from collections import deque
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
 import time
-from functools import partial
+from functools import lru_cache, partial
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -167,53 +168,122 @@ def distributed(fn, mesh):
 
 
 def map_batches(fn, w, x, y, mesh, batch=1):
-    """Keep final batch shape fixed by duplicating whole examples then dropping them."""
+    """Overlap transfers and execution, with at most two batches in flight."""
     if len(x) != len(y) or len(x) == 0:
         raise ValueError("empty or unmatched input")
+    if type(batch) is not int or batch < 1:
+        raise ValueError("expected a positive integer batch size")
     size = mesh.size * batch
-    for i in range(0, len(x), size):
-        ids = np.arange(i, i + size).clip(max=len(x) - 1)
+    sharding = NamedSharding(mesh, P("dp"))
+    pending = deque()
 
-        def put(t):
-            return jax.device_put(t[ids].astype(np.int32), NamedSharding(mesh, P("dp")))
+    def put(t, start, count):
+        # Most host slices need at most a dtype conversion, not a gather.
+        rows = t[start : start + count]
+        if count < size:
+            padded = np.empty((size, *rows.shape[1:]), dtype=np.int32)
+            padded[:count] = rows
+            padded[count:] = rows[-1]
+            rows = padded
+        return jax.device_put(np.ascontiguousarray(rows, dtype=np.int32), sharding)
 
-        yield np.asarray(fn(w, put(x), put(y)))[: min(size, len(x) - i)]
+    def consume():
+        result, count = pending.popleft()
+        return np.asarray(result)[:count]
+
+    for start in range(0, len(x), size):
+        count = min(size, len(x) - start)
+        result = fn(w, put(x, start, count), put(y, start, count))
+        result.copy_to_host_async()
+        pending.append((result, count))
+        if len(pending) == 2:
+            yield consume()
+    while pending:
+        yield consume()
 
 
 def nll_fn(a, mesh, reset="none"):
+    return _compiled_nll(mesh, a.kind, a.block, a.tile, reset)
+
+
+@lru_cache(maxsize=16)
+def _compiled_nll(mesh, kind, block, tile, reset):
+    # Keep parameters dynamic. Only the immutable graph configuration is shared
+    # across the base, continuations, and repeated evaluation ranges.
     def forward(w, x, y):
-        h = engine.hidden(a.kind, w, x, remat=False, reset=reset, block=a.block)
-        table = w[embedding(a.kind)]
-        return jax.vmap(lambda r, t: engine.ce(r, t, table, tile=a.tile))(h[:, -y.shape[1] :], y)
+        h = engine.hidden(kind, w, x, remat=False, reset=reset, block=block)
+        table = w[embedding(kind)]
+        return jax.vmap(lambda r, t: engine.ce(r, t, table, tile=tile))(h[:, -y.shape[1] :], y)
 
     return distributed(forward, mesh)
 
 
-def validate(a, mesh):
-    f = a.val / "train.bin"
-    if digest(f) != VAL:
+def _file_identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _validation_data(path, identity, expected_digest):
+    # One verified read-only mapping per worker. Rehash on file changes.
+    if digest(path) != expected_digest:
         raise ValueError("incorrect validation data")
-    tokens = np.memmap(f, dtype="<u4", mode="r")
-    count = a.windows if a.windows is not None else 9276
-    if not 1 <= count <= 9276 or len(tokens) != 19000089:
-        raise ValueError("check validation size")
-    _, w = inference_model(a, mesh)
-    t = tokens[: count * 2048 + 1]
+    tokens = np.memmap(path, dtype="<u4", mode="r")
+    if len(tokens) != 19000089 or _file_identity(path) != identity:
+        raise ValueError("changed or incorrectly sized validation data")
+    return tokens
+
+
+def validate(a, mesh, model=None):
+    """Score whole windows in [start, stop). Each loss is a per-token mean."""
+    windows = a.windows if a.windows is not None else 9276
+    start = getattr(a, "start", 0)
+    stop = getattr(a, "stop", None)
+    stop = windows if stop is None else stop
+    if (
+        any(type(n) is not int for n in (start, stop, windows))
+        or not 0 <= start < stop <= windows <= 9276
+    ):
+        raise ValueError("invalid validation window range")
+    f = a.val / "train.bin"
+    tokens = _validation_data(f, _file_identity(f), VAL)
+    _, w = model if model is not None else inference_model(a, mesh)
+    t = tokens[start * 2048 : stop * 2048 + 1]
     x, y = t[:-1].reshape(-1, 2048), t[1:].reshape(-1, 2048)
-    losses = np.concatenate(list(map_batches(nll_fn(a, mesh), w, x, y, mesh, batch=a.batch)))
-    nll = float(losses.mean(dtype=np.float64))
-    print(
-        json.dumps(
-            dict(nll=nll, ppl=math.exp(nll), tokens=count * 2048, archive_ppl=REFERENCE[a.kind]),
-            allow_nan=False,
+    batch = getattr(a, "batch", 2)
+    losses = np.concatenate(list(map_batches(nll_fn(a, mesh), w, x, y, mesh, batch=batch)))
+    count = stop - start
+    if losses.shape != (count,) or not np.isfinite(losses).all() or np.any(losses < 0):
+        raise ValueError("invalid validation losses")
+    if getattr(a, "out", None) is not None:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        with a.out.open("x") as stream:
+            json.dump(dict(start=start, stop=stop, losses=losses.tolist()), stream, allow_nan=False)
+    else:
+        nll = float(losses.mean(dtype=np.float64))
+        print(
+            json.dumps(
+                dict(
+                    nll=nll, ppl=math.exp(nll), tokens=count * 2048, archive_ppl=REFERENCE[a.kind]
+                ),
+                allow_nan=False,
+            )
         )
-    )
+    size = mesh.size * batch
+    padded = ((count + size - 1) // size) * size
+    return dict(input_tokens=count * 2048, padded_input_tokens=padded * 2048)
 
 
 def last_fn(a, mesh):
+    return _compiled_last(mesh, a.kind, a.block, a.reset)
+
+
+@lru_cache(maxsize=16)
+def _compiled_last(mesh, kind, block, reset):
+    # The last-token projection has no loss tiling.
     def forward(w, x, codes):
-        h = engine.hidden(a.kind, w, x, remat=False, reset=a.reset, block=a.block)
-        z = engine.project(h[:, -1], w[embedding(a.kind)])
+        h = engine.hidden(kind, w, x, remat=False, reset=reset, block=block)
+        z = engine.project(h[:, -1], w[embedding(kind)])
         picked = jnp.take_along_axis(z, codes, axis=1)
         best = jnp.max(z, axis=1, keepdims=True)
         count = jnp.sum(z == best, axis=1, keepdims=True)
@@ -237,22 +307,74 @@ def hits(z):
     )
 
 
-def evaluate(a, mesh):
-    data = Corpus(a.data)
+def _dev_reference(a, info, pairs, start, stop):
+    """Read only complete, matched dev scores. A cue can supply natural losses to load."""
+    from compare import METRICS, read
+
+    path = getattr(a, "reuse", None)
+    if path is None:
+        return {}
+    if info["split"] != "dev":
+        raise ValueError("reuse is restricted to development scores")
+    expected = getattr(a, "reuse_hash", None)
+    if expected is not None and digest(path) != expected:
+        raise ValueError("changed development scores")
+    header, rows = read(path)
+    plain = dict(info, reset="none", records=8, cue=False)
+    allowed = [plain]
+    if info["reset"] == "none" and info["records"] == 32 and not info["cue"]:
+        allowed.append(dict(plain, cue=True))
+    if header["meta"] not in allowed or header["pairs"] != pairs:
+        raise ValueError("incompatible reuse source")
+    if not header["lengths"] or sorted(set(header["lengths"])) != header["lengths"]:
+        raise ValueError("invalid reference lengths")
+    previous = {}
+    for row in rows:
+        if not all(math.isfinite(row[k]) for k in METRICS):
+            raise ValueError("nonfinite reference score")
+        if start <= row["pair"] < stop:
+            previous.setdefault(row["length"], []).append(row)
+    return previous
+
+
+def evaluate(a, mesh, model=None, data=None, tok=None):
+    """Score the global pair range [start, stop) and return work before/after padding.
+
+    Shards contain whole matched pairs. The header is the full job's identity,
+    so merged results use the same format as an independent single-job call.
+    """
+
+    if data is None:
+        data = Corpus(a.data)
     tok_hash = digest(a.tokenizer / "tokenizer.json")
     if data.meta.get("tokenizer_sha256", tok_hash) != tok_hash:
         raise ValueError("tokenizer mismatch")
-    tok = load_tokenizer(a.tokenizer)
-    encode = lambda s: tok.encode(s, add_special_tokens=False).ids
+    if tok is None:
+        tok = load_tokenizer(a.tokenizer)
+
+    @lru_cache(maxsize=4096)
+    def encode(s):
+        return tok.encode(s, add_special_tokens=False).ids
+
     pairs = a.pairs if a.pairs is not None else data.meta["pairs"]
+    start = getattr(a, "start", 0)
+    stop = getattr(a, "stop", None)
+    if stop is None:
+        stop = pairs
     lengths = sorted(set(a.lengths))
-    if not 1 <= pairs <= data.meta["pairs"] or a.out.exists():
-        raise ValueError("invalid pair count or output exists")
-    if any(n < 2048 or n & (n - 1) or n > data.meta["span"] for n in lengths):
+    if not 0 <= start < stop <= pairs <= data.meta["pairs"] or a.out.exists():
+        raise ValueError("invalid pair count, shard range or output exists")
+    if not lengths or any(n < 2048 or n & (n - 1) or n > data.meta["span"] for n in lengths):
         raise ValueError("invalid scoring length")
-    if a.reset != "none" and (a.kind != "ska" or min(lengths) <= 2048):
+    if a.reset != "none" and (a.kind != "ska" or lengths[0] <= 2048):
         raise ValueError("need nonempty prefix for SKA branch resets")
-    meta, w = inference_model(a, mesh)
+    checkpoint = a.weights or a.base
+    if model is None:
+        meta, w = inference_model(a, mesh)
+    else:
+        meta, w = model
+        if meta != inspect(checkpoint) or meta["kind"] != a.kind:
+            raise ValueError("wrong resident checkpoint")
     info = dict(
         kind=a.kind,
         readout=0,
@@ -268,55 +390,85 @@ def evaluate(a, mesh):
         tokenizer_hash=tok_hash,
         script=code_id(),
         adapter=f"jax-{a.block}",
-        weight_hash=digest((a.weights or a.base) / "manifest.json"),
+        tile=a.tile,
+        weight_hash=digest(checkpoint / "manifest.json"),
     )
-    rows = data.rows(a.split)[: pairs * 2]
+    previous = _dev_reference(a, info, pairs, start, stop)
+    plain = a.reset == "none" and not a.cue and a.records == 8
+    rows = data.rows(a.split)[2 * start : 2 * stop]
+    if len(rows) != 2 * (stop - start) or rows.shape[1] <= lengths[-1]:
+        raise ValueError("incomplete document bank")
     x, y = rows[:, :-1], rows[:, -256:]
     natural = nll_fn(a, mesh)
     loss_fn = nll_fn(a, mesh, a.reset) if a.reset != "none" else natural
     probe_fn = last_fn(a, mesh)
-    cache = {}
+    work = dict(input_tokens=0, padded_input_tokens=0)
+
+    def score(fn, inputs, labels):
+        # Probe and natural batches both use one sequence per local device.
+        count, n = inputs.shape
+        work["input_tokens"] += count * n
+        work["padded_input_tokens"] += ((count + mesh.size - 1) // mesh.size) * mesh.size * n
+        return np.concatenate(list(map_batches(fn, w, inputs, labels, mesh)))
+
+    # Preserve JAX FP32 subtraction when the reference is read back from JSON.
+    cache = {
+        n: np.asarray([r["nll"] for r in records], dtype=np.float32)
+        for n, records in previous.items()
+    }
 
     def baseline(n):
         if n not in cache:
-            cache[n] = np.concatenate(list(map_batches(natural, w, x[:, -n:], y, mesh)))
+            cache[n] = score(natural, x[:, -n:], y)
         return cache[n]
 
     results = {}
     for n in lengths:
+        prior = previous.get(n)
+        if plain and prior is not None:
+            for r in prior:
+                results[r["doc"], n] = r
+            continue
         inputs = x[:, -n:]
-        foil = inputs.copy()
-        foil[:, : n // 2] = inputs[np.arange(len(inputs)) ^ 1, : n // 2]
-        full = (
-            baseline(n)
-            if a.reset == "none"
-            else np.concatenate(list(map_batches(loss_fn, w, inputs, y, mesh)))
-        )
-        swap = np.concatenate(list(map_batches(loss_fn, w, foil, y, mesh)))
-        short, half = baseline(2048), baseline(n // 2)
-        # Stream probes in host chunks to bound staging memory at 128K+.
-        for first in range(0, len(x), mesh.size):
-            prompts, options, details = [], [], []
-            for j in range(first, min(len(x), first + mesh.size)):
-                depth = (0.05, 0.25, 0.45)[j % 3]
-                p, q, codes, lag = probes(inputs[j], encode, [a.seed, j], a.records, depth, a.cue)
-                prompts.extend([p, q])
-                options.extend([codes, codes])
-                details.append((j, depth, lag))
-            z = np.concatenate(
-                list(map_batches(probe_fn, w, np.stack(prompts), np.asarray(options), mesh))
-            )
-            for i, (j, depth, lag) in enumerate(details):
-                results[j, n] = dict(
-                    pair=j // 2,
-                    doc=j,
-                    length=n,
-                    depth=depth,
-                    lag=lag,
+        # Resets change full and swapped predictions. They only share unaffected
+        # short and half-length baselines. Cue/load reuse natural metrics only.
+        if a.reset != "none" or prior is None:
+            foil = inputs.copy()
+            foil[:, : n // 2] = inputs[np.arange(len(inputs)) ^ 1, : n // 2]
+            full = baseline(n) if a.reset == "none" else score(loss_fn, inputs, y)
+            swap = score(loss_fn, foil, y)
+            short, half = baseline(2048), baseline(n // 2)
+            metrics = [
+                dict(
                     nll=float(full[j]),
                     half_gain=float(half[j] - full[j]),
                     short_gain=float(short[j] - full[j]),
                     swap_gain=float(swap[j] - full[j]),
+                )
+                for j in range(len(inputs))
+            ]
+        else:
+            keys = ("nll", "half_gain", "short_gain", "swap_gain")
+            metrics = [{k: r[k] for k in keys} for r in prior]
+        # Stage a bounded number of complete twins, even on the longest grids.
+        for first in range(0, len(x), mesh.size):
+            prompts, options, details = [], [], []
+            for j in range(first, min(len(x), first + mesh.size)):
+                doc = 2 * start + j
+                depth = (0.05, 0.25, 0.45)[doc % 3]
+                p, q, codes, lag = probes(inputs[j], encode, [a.seed, doc], a.records, depth, a.cue)
+                prompts.extend([p, q])
+                options.extend([codes, codes])
+                details.append((j, doc, depth, lag))
+            z = score(probe_fn, np.stack(prompts), np.asarray(options))
+            for i, (j, doc, depth, lag) in enumerate(details):
+                results[doc, n] = dict(
+                    pair=doc // 2,
+                    doc=doc,
+                    length=n,
+                    depth=depth,
+                    lag=lag,
+                    **metrics[j],
                     **hits(z[2 * i : 2 * i + 2]),
                 )
     a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -325,6 +477,7 @@ def evaluate(a, mesh):
         for key in sorted(results):
             print(json.dumps(results[key], allow_nan=False), file=stream)
         print(json.dumps({"complete": True}), file=stream)
+    return work
 
 
 def preflight(a, mesh):

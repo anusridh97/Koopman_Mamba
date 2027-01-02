@@ -16,7 +16,7 @@ def config(tmp_path, backend="cuda"):
         tokenizer=str(tmp_path / "tok"),
         bases={k: str(tmp_path / k) for k in run.KINDS},
         backend=backend,
-        **({"cuda_eval_mode": "jobs"} if backend == "cuda" else {}),
+        **{f"{backend}_eval_mode": "jobs"},
         mamba_repo=str(tmp_path / "upstream"),
         dev_pairs=3,
         test_pairs=3,
